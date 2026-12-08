@@ -2,20 +2,23 @@
 name = "adaptif-gatotkaca-threadpool"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+authors = ["PT Adaptif Sinergi Dinamis"]
 description = "Blocking thread pool for synchronous work, with a per-handle ring or Treiber-stack MPMC queue. Standalone: no async runtime needed."
+license = "MIT OR Apache-2.0"
 readme = "README.md"
+homepage = "https://adaptif.co.id/"
+documentation = "https://docs.rs/adaptif-gatotkaca-threadpool"
 categories = ["concurrency"]
 keywords = ["thread-pool", "blocking", "lock-free", "spawn-blocking"]
 
 [dependencies]
 adaptif-gatotkaca-utils = "0.18.1"
 
-# The `blocking::loom_tests` models, built only with `--cfg loom`.
-[target.'cfg(loom)'.dependencies]
-loom = "0.7.2"
-
 [dev-dependencies]
 futures = "0.3"
+# Used by the `blocking::loom_tests` models, compiled only with `--cfg loom`.
+loom = "0.7.2"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

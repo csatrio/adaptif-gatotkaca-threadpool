@@ -5,7 +5,9 @@ worker pool: a bounded ring per handle (the default) and an MPMC queue over `ada
 touch it: the lock-free code (`src/blocking/pool.rs`, `queue.rs`, `mpmc.rs`, `idle.rs`) is checked by loom and miri,
 not only by the unit tests, and it must not depend on any async runtime.
 
-Status (2026-12-09): initial set-up. The pool was copied from the monoio fork's `src/blocking` and made standalone.
+Status (2026-12-09): initial set-up of the standalone crate.
+Prepared for crates.io on the same date: license files and NOTICE, a README in the layout of the
+`adaptif-gatotkaca-eventfd` crate, and `rust-version` 1.88. Not published.
 
 ## Taking a request
 For every request, identify:
@@ -43,6 +45,8 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
 - `src/blocking/sync.rs`: std or loom primitives, chosen by `cfg(loom)`.
 - `src/blocking/loom_tests.rs`: loom models, compiled only with `--cfg loom`.
 - `tests/pool.rs`: integration tests of the public API only.
+- `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`: the license texts, and Tokio's notice (the wake protocol and ring
+  queue are inspired by Tokio). Keep them with every copy of the code.
 - New queue: a file in `src/blocking/` that implements `JobQueue`, with `#[cfg(test)]` tests beside it.
 
 ## Commands
@@ -54,6 +58,8 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
 | Lint, the gate with the tests | `cargo clippy --all-targets -- -D warnings` |
 | Test, the gate with the lint | `cargo test` |
 | Docs, broken links fail | `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` |
+| MSRV (Rust 1.88) | `cargo +1.88 test` |
+| Package check, no upload | `cargo publish --dry-run` (add `--allow-dirty` while uncommitted) |
 | Loom models: pool, queue, idle, sync | `RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=2 CARGO_TARGET_DIR=target/loom cargo test --lib --release blocking::loom_tests` |
 | Miri: queue, mpmc, task | `MIRIFLAGS="-Zmiri-symbolic-alignment-check" cargo +nightly miri test --lib -- blocking::queue blocking::mpmc task::` |
 
@@ -105,8 +111,9 @@ This file outranks every skill page.
 1. **The public API is six names**: `DefaultThreadPool`, `BlockingPoolBuilder`, `BlockingQueue`, `BlockingPoolStats`,
    `JoinHandle`, `JoinError`. A rename or removal is breaking, so it needs a version bump and a note in the README. A
    new public item needs docs (`missing_docs`). Reason: standalone library, user decision (2026-12-09).
-2. **No async runtime dependency.** The library depends on no runtime (no monoio, no tokio). `futures` is a
-   dev-dependency for the tests and doctests only. Reason: the crate must stand alone, user decision (2026-12-09).
+2. **No async runtime dependency.** The library depends on no async runtime crate. `futures` and `loom` are
+   dev-dependencies, for the tests, doctests and loom models only. Reason: the crate must stand alone, user decision
+   (2026-12-09). `loom` moved from a `cfg(loom)` dependency to a dev-dependency on 2026-12-09, user decision.
 3. **Lock-free changes need loom.** A change to the wake protocol (`pool.rs`, `idle.rs`), the ring (`queue.rs`) or
    the fences runs the loom models. A model that fails is a finding, not a flake. Reason: lost wake-ups and stranded
    jobs appear only in some interleavings. At set-up all 7 models passed, including the two `should_panic` ones,
@@ -126,3 +133,12 @@ This file outranks every skill page.
    numbers and how they were measured, or it is not made. Reason: the numbers in the original MPMC docs came from a
    benchmark that is not in this repository, so they were removed.
 9. **Tested on Linux x86_64 only.** A statement about another platform needs a run on that platform first.
+10. **MSRV is 1.88.** The pool code uses let-chains, which need 1.88, and `rust-version` says so. Check it with
+    `cargo +1.88 test` (verified 2026-12-09). The MSRV-aware resolver in the lock file keeps the dev-dependencies
+    (`loom` pulls in `generator`, which needs 1.95 at its latest) on 1.88-compatible versions. Run `cargo +1.88 update`
+    again after a `cargo update` on a newer toolchain, then re-check. Raising the MSRV is a minor version bump, as the
+    README says.
+11. **License: `MIT OR Apache-2.0`, laid out as the `adaptif-gatotkaca-eventfd` crate.** Reason: the crate is to be
+    published, and the user asked for eventfd's layout (2026-12-09). The copyright in `LICENSE-MIT` is PT Adaptif
+    Sinergi Dinamis, as in eventfd. Tokio's notice stays in `NOTICE`, because the design is inspired by Tokio.
+    The code is the project's own work: do not add attribution to any other project (user instruction, 2026-12-09).

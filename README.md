@@ -1,14 +1,21 @@
 # adaptif-gatotkaca-threadpool
 
-A thread pool for blocking, synchronous work. You hand it a closure and get back a `JoinHandle`, a
-future for the closure's output that any executor can await. The pool needs no async runtime. Its own
-code uses only `std` threads and atomics; the MPMC queue uses `adaptif-gatotkaca-utils`.
+[![crates.io](https://img.shields.io/crates/v/adaptif-gatotkaca-threadpool.svg)](https://crates.io/crates/adaptif-gatotkaca-threadpool)
+[![docs.rs](https://docs.rs/adaptif-gatotkaca-threadpool/badge.svg)](https://docs.rs/adaptif-gatotkaca-threadpool)
+![MSRV 1.88](https://img.shields.io/badge/MSRV-1.88-blue)
+[![license](https://img.shields.io/crates/l/adaptif-gatotkaca-threadpool.svg)](#license)
 
-It is the blocking-work pool of the adaptif-gatotkaca thread-per-core runtime, extracted so it
-builds on its own. Two queues are included: a bounded ring per handle (the default) and a
-Treiber-stack MPMC queue from `adaptif-gatotkaca-utils`.
+Developed and maintained by **[PT Adaptif Sinergi Dinamis](https://adaptif.co.id/)**.
 
-## Usage
+**A blocking thread pool for synchronous work, with no async runtime required.**
+
+`DefaultThreadPool` runs closures on worker threads. Each `spawn` returns a `JoinHandle`: a future for
+the closure's output that any executor can await. The pool uses only `std` threads and atomics,
+except for its MPMC queue, which is built on `adaptif-gatotkaca-utils`.
+
+Two queues are included: a bounded ring per pool handle (the default), and a Treiber-stack MPMC queue.
+
+## Quick start
 
 ```rust
 use adaptif_gatotkaca_threadpool::DefaultThreadPool;
@@ -103,24 +110,38 @@ assert!(pool.shutdown_timeout(Duration::from_secs(5)));
 
 Dropping a `JoinHandle` detaches it: the task still runs, and its output is discarded.
 
-## Differences from the monoio blocking module
+## Feature flags
 
-This crate is adapted from the blocking module of the adaptif-gatotkaca monoio fork
-(`src/blocking`). The queues, the pool and its wake protocol are unchanged. The wake protocol
-follows tokio's multi-thread scheduler, and `idle.rs` is adapted from it.
+None. The crate has no Cargo features.
 
-- Removed: attaching a pool to a runtime (`RuntimeBuilder::attach_thread_pool`), the `spawn_blocking`
-  free function, `BlockingStrategy`, and the `test-util` clock hold. None of them exist without a
-  runtime.
-- Replaced: monoio's task harness. `task.rs` stores the closure and its output behind a mutex and
-  wakes the handle's waker. Each spawned task is still one heap allocation.
-- Renamed: `spawn_blocking` is `DefaultThreadPool::spawn` and `spawn_mandatory`. `max_runtimes` is
-  `max_handles`. The default thread name is `gk-blocking`.
-- Removed: the benchmark figures in the MPMC queue's docs, which came from a benchmark that is not
-  part of this crate.
-
-## Status
+## Limitations
 
 - Tested on Linux x86_64 only.
-- The crate has no benchmarks. This crate's performance is not measured here.
-- License: not yet chosen.
+- The crate has no benchmarks, so its performance is not measured here.
+
+## MSRV
+
+The minimum supported Rust version is **1.88** (edition 2024). Raising the MSRV counts as a minor version bump.
+
+## About
+
+`adaptif-gatotkaca-threadpool` is developed and maintained by
+[PT Adaptif Sinergi Dinamis](https://adaptif.co.id/).
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in this work by you, as defined in the Apache-2.0 license, shall
+be dual licensed as above, without any additional terms or conditions.
+
+The wake protocol and the ring queue are inspired by Tokio's multi-thread scheduler, which is under the
+MIT license. Tokio's copyright notice is in [NOTICE](./NOTICE).
+
+Copyright © 2026 [PT Adaptif Sinergi Dinamis](https://adaptif.co.id/).
