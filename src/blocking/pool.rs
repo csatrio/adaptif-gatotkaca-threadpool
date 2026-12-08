@@ -6,9 +6,7 @@
 //!   searches and someone sleeps, it takes the most recently parked worker off the sleeper list
 //!   (LIFO: warm caches; the oldest ones time out) and unparks it, counting it as unparked and
 //!   searching. The producer writes nothing shared beyond its own lane, so producers on different
-//!   handles do not bounce the state word's cache line between them (`adaptif-gatotkaca-utils`
-//!   0.17's recommended handshake for `GkTreiberMpmc`; a `SeqCst` read-modify-write there measured
-//!   15 to 25% slower with 2 or 4 producers).
+//!   handles do not bounce the state word's cache line between them.
 //! - A worker with nothing to do becomes a searcher (at most about half the workers search),
 //!   scans, and parks: under the sleeper lock it leaves the unparked (and searching) count and
 //!   joins the list. The last searcher to park re-checks the queue and wakes a worker if a job
@@ -40,7 +38,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use adaptif_gatotkaca_utils::crossbeam_utils::CachePadded;
+use crossbeam_utils::CachePadded;
 
 use super::{
     idle::{LIVE_ONE, SEARCH_ONE, SHUTDOWN, State, UNPARK_ONE},
@@ -90,8 +88,6 @@ pub(crate) struct Shared<J, Q> {
     threads: Mutex<Threads>,
     /// Producer handles alive; the last one to drop shuts the pool down.
     handles: AtomicUsize,
-    /// A parked worker polls for work only polling reaches (see `JobQueue::poll_interval`).
-    poller: AtomicBool,
     config: Config,
     _job: PhantomData<fn(J)>,
 }
@@ -135,7 +131,6 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
             sleepers: Mutex::new(Vec::new()),
             threads: Mutex::new(Threads { handles: Vec::new(), next_id: 0, waiter: None }),
             handles: AtomicUsize::new(1),
-            poller: AtomicBool::new(false),
             config,
             _job: PhantomData,
         });
@@ -360,15 +355,10 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
                 let _ = Self::spawn_worker(this);
             }
             // The last searcher found work; producers that pushed while it searched did not wake
-            // anyone, so hand over to the next worker if work is left (in a lane, or in a chain
-            // only a polling worker would reach).
-            if prev.searching() == 1 && (this.has_work_after_fence() || this.queue.poll_interval().is_some()) {
+            // anyone, so hand over to the next worker if work is left in a lane.
+            if prev.searching() == 1 && this.has_work_after_fence() {
                 this.notify_one();
             }
-        } else if Q::shares(&batch) && !this.poller.load(Acquire) {
-            // We published the rest of a chain and may block in its first job: make sure an idle
-            // worker polls for it (the woken one finds nothing yet and parks as the poller).
-            this.notify_one();
         }
         for job in batch {
             // `BlockingTask` catches the closure's panic; this guards the rest (and the counts).
@@ -399,36 +389,16 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
             self.notify_one();
         }
 
-        // Work that only a polling worker reaches (a shared chain whose owner may be blocked):
-        // one parked worker, the poller, looks again every `poll` while there is any.
-        let poll = self.queue.poll_interval();
-        let poller = poll.is_some() && self.poller.compare_exchange(false, true, AcqRel, Relaxed).is_ok();
-        let timed = self.config.keep_alive.is_some() || poller;
+        let timed = self.config.keep_alive.is_some();
         let start = timed.then(Instant::now);
         let mut keep_deadline = self.config.keep_alive.zip(start).map(|(d, t)| t + d);
-        let poll_deadline = if poller { poll.zip(start).map(|(d, t)| t + d) } else { None };
-        let parked = loop {
+        loop {
             if sleeper.notified.swap(false, Acquire) {
                 // The waker counted us as unparked and searching.
                 w.searching = true;
                 break Parked::Woken;
             }
             let now = timed.then(Instant::now);
-            if let (Some(now), Some(d)) = (now, poll_deadline)
-                && now >= d
-            {
-                // Time to look: leave the list as an unparked searcher, as if woken.
-                let mut sleepers = lock(&self.sleepers);
-                if sleeper.notified.load(Acquire) {
-                    continue;
-                }
-                if let Some(i) = sleepers.iter().position(|x| Arc::ptr_eq(x, sleeper)) {
-                    sleepers.remove(i);
-                }
-                self.state.fetch_add(UNPARK_ONE + SEARCH_ONE, SeqCst);
-                w.searching = true;
-                break Parked::Woken;
-            }
             if let (Some(now), Some(d)) = (now, keep_deadline)
                 && now >= d
             {
@@ -449,14 +419,9 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
                 keep_deadline = self.config.keep_alive.map(|k| now + k);
                 continue;
             }
-            let timeout =
-                [keep_deadline, poll_deadline].into_iter().flatten().min().zip(now).map(|(d, now)| d.saturating_duration_since(now));
+            let timeout = keep_deadline.zip(now).map(|(d, now)| d.saturating_duration_since(now));
             parker.park(timeout);
-        };
-        if poller {
-            self.poller.store(false, Release);
         }
-        parked
     }
 
     /// At shutdown (the bit seen): take every queued job, running the mandatory ones.

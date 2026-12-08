@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 authors = ["PT Adaptif Sinergi Dinamis"]
-description = "Blocking thread pool for synchronous work, with a per-handle ring or Treiber-stack MPMC queue. Standalone: no async runtime needed."
+description = "Blocking thread pool for synchronous work, with a per-handle lock-free ring queue. Standalone: no async runtime needed."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 homepage = "https://adaptif.co.id/"
@@ -13,7 +13,8 @@ categories = ["concurrency"]
 keywords = ["thread-pool", "blocking", "lock-free", "spawn-blocking"]
 
 [dependencies]
-adaptif-gatotkaca-utils = "0.18.1"
+# Cache-line padding for the pool's shared state and the ring's indices.
+crossbeam-utils = "0.8"
 
 [dev-dependencies]
 futures = "0.3"

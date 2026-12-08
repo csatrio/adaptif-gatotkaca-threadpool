@@ -1,4 +1,4 @@
-//! The public surface of the pool, end to end: both queues, mandatory tasks at shutdown, and
+//! The public surface of the pool, end to end: many spawners, mandatory tasks at shutdown, and
 //! cancellation of what was queued when the pool shut down.
 
 use std::{
@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use adaptif_gatotkaca_threadpool::{BlockingQueue, DefaultThreadPool, JoinHandle};
+use adaptif_gatotkaca_threadpool::{DefaultThreadPool, JoinHandle};
 
 fn assert_send<T: Send>() {}
 
@@ -16,23 +16,22 @@ fn handles_and_pool_are_send() {
     assert_send::<JoinHandle<u32>>();
 }
 
+/// Two threads spawn through their own clones of one pool: every task runs once, with its output.
 #[test]
-fn every_task_runs_on_both_queues() {
-    for queue in [BlockingQueue::Ring, BlockingQueue::Mpmc] {
-        let pool = DefaultThreadPool::builder().core_threads(2).max_threads(4).queue(queue).build().unwrap();
-        let spawners: Vec<_> = (0..2u64)
-            .map(|t| {
-                let pool = pool.clone();
-                std::thread::spawn(move || {
-                    let handles: Vec<_> = (0..5_000u64).map(|i| pool.spawn(move || t * 10_000 + i)).collect();
-                    handles.into_iter().map(|h| futures::executor::block_on(h).unwrap()).sum::<u64>()
-                })
+fn every_task_runs_across_handles() {
+    let pool = DefaultThreadPool::builder().core_threads(2).max_threads(4).build().unwrap();
+    let spawners: Vec<_> = (0..2u64)
+        .map(|t| {
+            let pool = pool.clone();
+            std::thread::spawn(move || {
+                let handles: Vec<_> = (0..5_000u64).map(|i| pool.spawn(move || t * 10_000 + i)).collect();
+                handles.into_iter().map(|h| futures::executor::block_on(h).unwrap()).sum::<u64>()
             })
-            .collect();
-        let total: u64 = spawners.into_iter().map(|s| s.join().unwrap()).sum();
-        let expected: u64 = (0..2u64).map(|t| (0..5_000u64).map(|i| t * 10_000 + i).sum::<u64>()).sum();
-        assert_eq!(total, expected, "{queue:?}");
-    }
+        })
+        .collect();
+    let total: u64 = spawners.into_iter().map(|s| s.join().unwrap()).sum();
+    let expected: u64 = (0..2u64).map(|t| (0..5_000u64).map(|i| t * 10_000 + i).sum::<u64>()).sum();
+    assert_eq!(total, expected);
 }
 
 /// Six sleeps of 500 ms on six threads overlap: the whole takes about one sleep.

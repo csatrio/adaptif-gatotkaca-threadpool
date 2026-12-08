@@ -10,10 +10,10 @@ Developed and maintained by **[PT Adaptif Sinergi Dinamis](https://adaptif.co.id
 **A blocking thread pool for synchronous work, with no async runtime required.**
 
 `DefaultThreadPool` runs closures on worker threads. Each `spawn` returns a `JoinHandle`: a future for
-the closure's output that any executor can await. The pool uses only `std` threads and atomics,
-except for its MPMC queue, which is built on `adaptif-gatotkaca-utils`.
+the closure's output that any executor can await. The pool uses only `std` threads and atomics, plus
+`crossbeam-utils` for cache-line padding.
 
-Two queues are included: a bounded ring per pool handle (the default), and a Treiber-stack MPMC queue.
+Each pool handle queues its tasks in its own bounded ring.
 
 ## Quick start
 
@@ -39,13 +39,12 @@ a pool that grows and shrinks:
 ```rust
 use std::time::Duration;
 
-use adaptif_gatotkaca_threadpool::{BlockingQueue, DefaultThreadPool};
+use adaptif_gatotkaca_threadpool::DefaultThreadPool;
 
 let pool = DefaultThreadPool::builder()
     .core_threads(2)
     .max_threads(16)
     .keep_alive(Some(Duration::from_secs(5)))
-    .queue(BlockingQueue::Mpmc)
     .build()
     .unwrap();
 ```
@@ -56,23 +55,17 @@ let pool = DefaultThreadPool::builder()
 | `max_threads` | 512 | Most threads. Blocking work needs more threads than cores. |
 | `keep_alive` | 10 s | Idle time after which a thread beyond `core_threads` exits. `None`: never. |
 | `spin` | 0 | How long an idle thread looks for work before it parks. |
-| `queue` | `Ring` | `Ring` or `Mpmc` (below). |
 | `queue_capacity` | 256 | Ring size per handle, rounded up to a power of two (2 to 65536). |
-| `max_handles` | 64 | Handles that get their own ring or lane. More share one locked queue. |
-| `rescue_after` | 50 µs | `Mpmc` only: how long a shared chain's worker may stall before another takes it over. |
+| `max_handles` | 64 | Handles that get their own ring. More share one locked queue. |
 | `thread_name` | `gk-blocking` | Thread name prefix; threads are named `<prefix>-<n>`. |
 | `stack_size` | std default | Stack size of the threads. |
 | `on_thread_start`, `on_thread_stop` | none | Hooks run on each worker thread. |
 
-## Queues
+## Queue
 
-- **`BlockingQueue::Ring`** (default): one bounded ring per pool handle, adapted from tokio's
-  work-stealing run queue. A worker takes one task at a time, so a worker blocked in a long call
-  holds no other task. Each handle runs its tasks in FIFO order. A burst beyond the ring's capacity
-  spills into a locked overflow list.
-- **`BlockingQueue::Mpmc`**: one Treiber stack per handle, from `adaptif-gatotkaca-utils`. A push is
-  one compare-and-swap. A worker reaps a whole stack and shares the rest of it. An idle worker takes
-  over a chain whose worker has stalled for `rescue_after`. Tasks within a chain run in FIFO order.
+Each pool handle has its own bounded ring, inspired by tokio's work-stealing run queue. A worker
+takes one task at a time, so a worker blocked in a long call holds no other task. Each handle runs
+its tasks in FIFO order. A burst beyond the ring's capacity spills into a locked overflow list.
 
 ## Handles, spawning and shutdown
 

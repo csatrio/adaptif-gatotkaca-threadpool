@@ -3,5 +3,5 @@
 mod blocking;
 mod task;
 
-pub use blocking::{BlockingPoolBuilder, BlockingPoolStats, BlockingQueue, DefaultThreadPool};
+pub use blocking::{BlockingPoolBuilder, BlockingPoolStats, DefaultThreadPool};
 pub use task::{JoinError, JoinHandle};

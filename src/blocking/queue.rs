@@ -26,7 +26,7 @@ use std::{
     sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
-use adaptif_gatotkaca_utils::crossbeam_utils::CachePadded;
+use crossbeam_utils::CachePadded;
 
 use super::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Mutex, UnsafeCell, lock, spin_hint};
 
@@ -50,8 +50,8 @@ impl<B> Pop<B> {
     }
 }
 
-/// The queue the pool runs on. Producers push to their own lane; workers take batches of jobs
-/// (one job for [`RingQueue`], a reaped chain for the MPMC queue) from any lane.
+/// The queue the pool runs on. Producers push to their own lane; workers take one job at a time
+/// from any lane.
 pub(crate) trait JobQueue<J>: Send + Sync + 'static {
     /// A producer's lane. Used by one thread at a time.
     type Lane: Send;
@@ -80,19 +80,6 @@ pub(crate) trait JobQueue<J>: Send + Sync + 'static {
 
     /// Whether any lane holds a job a worker would find with `pop` right away.
     fn has_work(&self) -> bool;
-
-    /// Jobs exist that an idle worker reaches only by looking again later (the MPMC queue's shared
-    /// chains, rescued once stalled): how long a parked worker may sleep before it looks. `None`:
-    /// nothing such.
-    fn poll_interval(&self) -> Option<std::time::Duration> {
-        None
-    }
-
-    /// Whether `batch` shared the rest of its jobs with other workers, who reach them only by
-    /// polling (`poll_interval`) once its worker stalls.
-    fn shares(_batch: &Self::Batch<'_>) -> bool {
-        false
-    }
 
     /// Take every job of `lane` (the producer cancelling what it pushed after shutdown).
     ///

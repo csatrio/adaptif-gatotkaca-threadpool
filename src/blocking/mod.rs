@@ -1,4 +1,4 @@
-//! The blocking pool: [`DefaultThreadPool`], its [`BlockingPoolBuilder`], and the queues it runs on.
+//! The blocking pool: [`DefaultThreadPool`], its [`BlockingPoolBuilder`], and the queue it runs on.
 //!
 //! [`DefaultThreadPool::spawn`] queues a closure for a worker thread and returns a
 //! [`JoinHandle`], a future for its output. Each clone of a pool is a producer with its own lane
@@ -11,13 +11,11 @@ use crate::task::{JoinHandle, Runnable, new_task};
 mod idle;
 #[cfg(all(test, loom))]
 mod loom_tests;
-mod mpmc;
 mod pool;
 mod queue;
 mod sync;
 
 use self::{
-    mpmc::MpmcQueue,
     pool::{Config, Job, PoolHandle, Shared},
     queue::{MAX_RING, MIN_RING, RingQueue},
 };
@@ -75,39 +73,6 @@ impl Job for BlockingTask {
     }
 }
 
-/// The queue a [`DefaultThreadPool`] runs on, set with [`BlockingPoolBuilder::queue`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub enum BlockingQueue {
-    /// One bounded ring per pool handle, with a locked overflow list for bursts beyond its
-    /// capacity. Workers take one task at a time, so a worker blocked in a long call holds no other
-    /// task. Strict FIFO per handle; the ring itself allocates nothing per task.
-    #[default]
-    Ring,
-    /// `adaptif-gatotkaca-utils`' `GkTreiberMpmc`: one Treiber stack per pool handle (one
-    /// compare-and-swap per push). A worker reaps a whole stack at once and shares the rest of it;
-    /// an idle worker takes over a chain whose worker has not moved for
-    /// [`rescue_after`](BlockingPoolBuilder::rescue_after). FIFO within a chain. Queue nodes come
-    /// from a pool per handle, allocated in blocks, so a warm handle allocates no queue node per
-    /// task.
-    Mpmc,
-}
-
-enum PoolKind {
-    Ring(PoolHandle<BlockingTask, RingQueue<BlockingTask>>),
-    Mpmc(PoolHandle<BlockingTask, MpmcQueue<BlockingTask>>),
-}
-
-/// `$body` with `$h` bound to the handle, whichever the queue.
-macro_rules! with_handle {
-    ($kind:expr, $h:ident => $body:expr) => {
-        match $kind {
-            PoolKind::Ring($h) => $body,
-            PoolKind::Mpmc($h) => $body,
-        }
-    };
-}
-
 /// A thread pool for blocking work, with worker threads that grow and shrink on demand.
 ///
 /// - **Handles.** Each clone (`clone()`) is a separate producer with its own queue lane, so
@@ -126,7 +91,7 @@ macro_rules! with_handle {
 ///   (their handles resolve to a cancelled [`JoinError`](crate::JoinError)), and so are tasks
 ///   spawned afterwards.
 pub struct DefaultThreadPool {
-    handle: PoolKind,
+    handle: PoolHandle<BlockingTask, RingQueue<BlockingTask>>,
 }
 
 impl DefaultThreadPool {
@@ -174,14 +139,13 @@ impl DefaultThreadPool {
         R: Send + 'static,
     {
         let (task, handle) = new_task(func);
-        let task = BlockingTask { task: Some(task), mandatory };
-        with_handle!(&self.handle, h => h.schedule(task));
+        self.handle.schedule(BlockingTask { task: Some(task), mandatory });
         handle
     }
 
     /// Counts of threads and queued tasks.
     pub fn stats(&self) -> BlockingPoolStats {
-        let (state, queued) = with_handle!(&self.handle, h => h.shared().snapshot());
+        let (state, queued) = self.handle.shared().snapshot();
         BlockingPoolStats { threads: state.live(), idle_threads: state.sleeping(), searching_threads: state.searching(), queued }
     }
 
@@ -189,19 +153,14 @@ impl DefaultThreadPool {
     /// Running tasks finish, queued mandatory tasks run, the others are cancelled. Returns whether
     /// all threads exited in time; always `false` when called from a pool thread.
     pub fn shutdown_timeout(&self, timeout: Duration) -> bool {
-        with_handle!(&self.handle, h => h.shared().shutdown(Some(timeout)))
+        self.handle.shared().shutdown(Some(timeout))
     }
 }
 
 impl Clone for DefaultThreadPool {
     /// Another handle to the same pool, with its own queue lane.
     fn clone(&self) -> Self {
-        Self {
-            handle: match &self.handle {
-                PoolKind::Ring(h) => PoolKind::Ring(h.clone()),
-                PoolKind::Mpmc(h) => PoolKind::Mpmc(h.clone()),
-            },
-        }
+        Self { handle: self.handle.clone() }
     }
 }
 
@@ -222,8 +181,7 @@ pub struct BlockingPoolStats {
     pub idle_threads: usize,
     /// Workers looking for a task.
     pub searching_threads: usize,
-    /// Tasks queued, not yet started (for [`BlockingQueue::Mpmc`], a lower bound: handles with
-    /// tasks queued plus shared chains).
+    /// Tasks queued, not yet started.
     pub queued: usize,
 }
 
@@ -236,8 +194,6 @@ pub struct BlockingPoolBuilder {
     spin: Duration,
     queue_capacity: usize,
     max_handles: usize,
-    queue: BlockingQueue,
-    rescue_after: Duration,
     thread_name: String,
     stack_size: Option<usize>,
     on_thread_start: Option<Hook>,
@@ -251,9 +207,7 @@ impl fmt::Debug for BlockingPoolBuilder {
             .field("max_threads", &self.max_threads)
             .field("keep_alive", &self.keep_alive)
             .field("spin", &self.spin)
-            .field("queue", &self.queue)
             .field("queue_capacity", &self.queue_capacity)
-            .field("rescue_after", &self.rescue_after)
             .field("max_handles", &self.max_handles)
             .field("thread_name", &self.thread_name)
             .field("stack_size", &self.stack_size)
@@ -270,8 +224,6 @@ impl Default for BlockingPoolBuilder {
             spin: Duration::ZERO,
             queue_capacity: 256,
             max_handles: 64,
-            queue: BlockingQueue::Ring,
-            rescue_after: Duration::from_micros(50),
             thread_name: "gk-blocking".into(),
             stack_size: None,
             on_thread_start: None,
@@ -321,26 +273,10 @@ impl BlockingPoolBuilder {
         self
     }
 
-    /// Pool handles that get their own ring or lane (default 64); more share one locked queue.
+    /// Pool handles that get their own ring (default 64); more share one locked queue.
     #[must_use]
     pub fn max_handles(mut self, n: usize) -> Self {
         self.max_handles = n;
-        self
-    }
-
-    /// The queue (default [`BlockingQueue::Ring`]).
-    #[must_use]
-    pub fn queue(mut self, queue: BlockingQueue) -> Self {
-        self.queue = queue;
-        self
-    }
-
-    /// [`BlockingQueue::Mpmc`] only: how long a shared chain's worker may stay in one task before
-    /// an idle worker takes the rest of the chain over (default 50 µs). Longer than a typical
-    /// short task, shorter than the delay acceptable for the tasks behind a blocked one.
-    #[must_use]
-    pub fn rescue_after(mut self, rescue_after: Duration) -> Self {
-        self.rescue_after = rescue_after;
         self
     }
 
@@ -392,18 +328,8 @@ impl BlockingPoolBuilder {
             on_stop: self.on_thread_stop,
         };
         let lanes = self.max_handles.clamp(1, 4096);
-        let handle = match self.queue {
-            BlockingQueue::Ring => {
-                let capacity = self.queue_capacity.clamp(MIN_RING, MAX_RING).next_power_of_two();
-                PoolKind::Ring(Shared::start(RingQueue::new(lanes, capacity), config)?)
-            }
-            BlockingQueue::Mpmc => {
-                // A chain slot per worker (the queue's advice), capped: parking scans them all.
-                let chains = max_threads.clamp(1, 256);
-                let queue = MpmcQueue::new(lanes, chains, self.rescue_after);
-                PoolKind::Mpmc(Shared::start(queue, config)?)
-            }
-        };
+        let capacity = self.queue_capacity.clamp(MIN_RING, MAX_RING).next_power_of_two();
+        let handle = Shared::start(RingQueue::new(lanes, capacity), config)?;
         Ok(DefaultThreadPool { handle })
     }
 }
@@ -439,13 +365,11 @@ mod tests {
     }
 
     #[test]
-    fn both_queues_run_every_task() {
-        for queue in [super::BlockingQueue::Ring, super::BlockingQueue::Mpmc] {
-            let pool = DefaultThreadPool::builder().core_threads(2).max_threads(4).queue(queue).build().unwrap();
-            let handles: Vec<_> = (0..1_000u32).map(|i| pool.spawn(move || i * 2)).collect();
-            let sum: u32 = handles.into_iter().map(|h| futures::executor::block_on(h).unwrap()).sum();
-            assert_eq!(sum, (0..1_000u32).map(|i| i * 2).sum::<u32>(), "{queue:?}");
-        }
+    fn every_task_runs() {
+        let pool = DefaultThreadPool::builder().core_threads(2).max_threads(4).build().unwrap();
+        let handles: Vec<_> = (0..1_000u32).map(|i| pool.spawn(move || i * 2)).collect();
+        let sum: u32 = handles.into_iter().map(|h| futures::executor::block_on(h).unwrap()).sum();
+        assert_eq!(sum, (0..1_000u32).map(|i| i * 2).sum::<u32>());
     }
 
     #[test]
