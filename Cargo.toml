@@ -1,0 +1,27 @@
+[package]
+name = "adaptif-gatotkaca-threadpool"
+version = "0.1.0"
+edition = "2024"
+description = "Blocking thread pool for synchronous work, with a per-handle ring or Treiber-stack MPMC queue. Standalone: no async runtime needed."
+readme = "README.md"
+categories = ["concurrency"]
+keywords = ["thread-pool", "blocking", "lock-free", "spawn-blocking"]
+
+[dependencies]
+adaptif-gatotkaca-utils = "0.18.1"
+
+# The `blocking::loom_tests` models, built only with `--cfg loom`.
+[target.'cfg(loom)'.dependencies]
+loom = "0.7.2"
+
+[dev-dependencies]
+futures = "0.3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"

@@ -1,0 +1,128 @@
+# AGENTS.md: adaptif-gatotkaca-threadpool
+
+A Rust library crate (no binary): the blocking thread pool of adaptif-gatotkaca, standalone. Two queues share one
+worker pool: a bounded ring per handle (the default) and an MPMC queue over `adaptif-gatotkaca-utils`. Before you
+touch it: the lock-free code (`src/blocking/pool.rs`, `queue.rs`, `mpmc.rs`, `idle.rs`) is checked by loom and miri,
+not only by the unit tests, and it must not depend on any async runtime.
+
+Status (2026-12-09): initial set-up. The pool was copied from the monoio fork's `src/blocking` and made standalone.
+
+## Taking a request
+For every request, identify:
+- **Context:** What the user is working on.
+- **Goal:** What needs to be achieved.
+- **Constraints:** Scope, technical limitations, and preferences.
+- **Acceptance Criteria:** How success will be verified.
+
+Treat these components as an internal task specification, not a mandatory output format.
+Do not invent requirements. Ask for clarification when ambiguity materially affects implementation.
+
+## Docs
+- `README.md` is the user-facing document and the crate's docs (`src/lib.rs` includes it). Its Rust blocks are
+  doctests. Update it when the public API or the behaviour users see changes.
+- Design lives in the module doc comments: the wake and shutdown protocol in `src/blocking/pool.rs`, the queue
+  invariants in `queue.rs` and `mpmc.rs`. Change them in the same change as the code they describe.
+- No decision log yet. A decision that changes a rule below gets an edit to that rule, with its date.
+- Troubleshooting, from the symptom to the place to read first:
+  - A task never runs, or a worker sleeps with work queued: `src/blocking/pool.rs` module docs (wake protocol), then
+    the loom models.
+  - A `JoinHandle` resolves cancelled: README, "Handles, spawning and shutdown".
+  - A miri "integer-to-pointer cast" warning in `mpmc.rs` tests: Rules, item 5. It comes from the dependency.
+
+## Layout
+- `Cargo.toml`: package, dependencies and the lint levels (`[lints]`). Lint levels are set here, not in code.
+- `rustfmt.toml`: formatter configuration.
+- `src/lib.rs`: crate root. Re-exports the public API and includes `README.md` as the crate docs.
+- `src/task.rs`: `JoinHandle`, `JoinError`, and the one-shot task slot shared by the queue and the handle.
+- `src/blocking/mod.rs`: `DefaultThreadPool`, `BlockingPoolBuilder`, `BlockingQueue`, `BlockingPoolStats`, and the
+  queue's `BlockingTask` wrapper. Public API changes start here.
+- `src/blocking/pool.rs`: workers, the wake, growth and shutdown protocol. It runs over any `JobQueue`.
+- `src/blocking/queue.rs`: the `JobQueue` trait, the ring queue (`RingQueue`), and the locked `Inject` list.
+- `src/blocking/mpmc.rs`: the MPMC queue over `adaptif-gatotkaca-utils`' `GkTreiberMpmc`.
+- `src/blocking/idle.rs`: the packed state word (searching, unparked, live, shutdown).
+- `src/blocking/sync.rs`: std or loom primitives, chosen by `cfg(loom)`.
+- `src/blocking/loom_tests.rs`: loom models, compiled only with `--cfg loom`.
+- `tests/pool.rs`: integration tests of the public API only.
+- New queue: a file in `src/blocking/` that implements `JobQueue`, with `#[cfg(test)]` tests beside it.
+
+## Commands
+| Task | Command |
+|---|---|
+| Build | `cargo build` |
+| Format (after editing Rust) | `cargo fmt --all` |
+| Format check | `cargo fmt --all -- --check` |
+| Lint, the gate with the tests | `cargo clippy --all-targets -- -D warnings` |
+| Test, the gate with the lint | `cargo test` |
+| Docs, broken links fail | `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` |
+| Loom models: pool, queue, idle, sync | `RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=2 CARGO_TARGET_DIR=target/loom cargo test --lib --release blocking::loom_tests` |
+| Miri: queue, mpmc, task | `MIRIFLAGS="-Zmiri-symbolic-alignment-check" cargo +nightly miri test --lib -- blocking::queue blocking::mpmc task::` |
+
+"Done" means the format check, clippy with `-D warnings`, and `cargo test` pass. A change to the code the loom
+models or miri cover also runs those (about 40 s and 60 s here). Miri needs the nightly `miri` component. The miri
+command leaves strict provenance off on purpose (Rules, item 5). Report only the runs you did.
+
+## Skills
+Skill pages live in the gatotkaca skills library at `/home/csatrio/rust-dev/gatotkaca-skills/`. They are not copied
+into this repository: read the page from the library when a change needs its lens. A page is guidance applied in the
+session; nothing launches it. Which page for which change (each row lists the general page and its Rust supplement,
+both read):
+- **Every piece of work**: `general/code-reviewer.md` + `rust/code-reviewer.md`; `general/silent-failure-hunter.md` +
+  `rust/silent-failure-hunter.md`; `general/pr-test-analyzer.md` + `rust/pr-test-analyzer.md`;
+  `general/code-simplifier.md` + `rust/code-simplifier.md`.
+- **A design or plan**: `general/architecture-critic.md`.
+- **`unsafe`** (`queue.rs`, `mpmc.rs`, `task.rs`): `rust/unsafe/unsafe-auditor.md`, and `rust/unsafe/miri-tests.md` for
+  its tests.
+- **Atomics and the wake protocol** (`pool.rs`, `idle.rs`, `queue.rs`): `general/concurrency/shared-state-reviewer.md` +
+  `rust/concurrency/lock-free-reviewer.md`; the loom models: `rust/concurrency/loom-models.md`.
+- **Futures, cancellation and shutdown** (`task.rs`, `JoinHandle`): `general/concurrency/async-reviewer.md` +
+  `rust/concurrency/async-reviewer.md`.
+- **The spawn, push and pop path**: `general/performance/hot-path-reviewer.md` + `rust/performance/hot-path-reviewer.md`;
+  the state word and cache padding: `rust/performance/memory-layout-reviewer.md`; a performance claim:
+  `general/performance/benchmark-designer.md` + `rust/performance/benchmark-designer.md`.
+- **A new or reshaped type**: `general/design/type-design-analyzer.md` + `rust/design/type-design-analyzer.md`.
+- **The public surface or a release**: `general/api/public-api-reviewer.md` + `rust/api/public-api-reviewer.md`.
+- **`cfg`, the loom switch, `Cargo.toml`, lints**: `general/platform/portability-reviewer.md` +
+  `rust/platform/portability-reviewer.md`.
+- **A crash, hang or flaky test**: `general/debugging/root-cause-debugger.md` + `rust/debugging/root-cause-debugger.md`.
+- **A commit or pull request**: `general/workflow/commit-and-pr.md`.
+
+This file outranks every skill page.
+
+## Tools
+- `rg` for contents and `fd` for file names. Both skip `target/`.
+- `cargo +nightly miri` for miri only. The nightly toolchain with the `miri` component is installed here.
+- `git --no-pager diff --stat` before a whole diff.
+
+## Formatting and lint
+- `rustfmt.toml` sets `edition = "2024"`, `max_width = 140` and `use_small_heuristics = "Max"`. Run `cargo fmt --all`
+  after an edit. No editor or git hook is set up yet.
+- Clippy levels are in `Cargo.toml`. `undocumented_unsafe_blocks` and `missing_safety_doc` are denied. Every `unsafe`
+  block and `unsafe impl` needs a `// SAFETY:` comment that states the invariant, in test code too. Do not silence
+  a lint in place: change the configuration with a reason, or fix the code.
+- `unsafe_op_in_unsafe_fn` is denied: an `unsafe fn` wraps each unsafe operation in its own `unsafe` block.
+
+## Rules
+1. **The public API is six names**: `DefaultThreadPool`, `BlockingPoolBuilder`, `BlockingQueue`, `BlockingPoolStats`,
+   `JoinHandle`, `JoinError`. A rename or removal is breaking, so it needs a version bump and a note in the README. A
+   new public item needs docs (`missing_docs`). Reason: standalone library, user decision (2026-12-09).
+2. **No async runtime dependency.** The library depends on no runtime (no monoio, no tokio). `futures` is a
+   dev-dependency for the tests and doctests only. Reason: the crate must stand alone, user decision (2026-12-09).
+3. **Lock-free changes need loom.** A change to the wake protocol (`pool.rs`, `idle.rs`), the ring (`queue.rs`) or
+   the fences runs the loom models. A model that fails is a finding, not a flake. Reason: lost wake-ups and stranded
+   jobs appear only in some interleavings. At set-up all 7 models passed, including the two `should_panic` ones,
+   which show that the models catch the weaker fences.
+4. **The `SeqCst` fences and read-modify-writes are load-bearing.** `state_after_publish`, `has_work_after_fence` and
+   the state changes in `pool.rs` depend on them. Weakening one needs the loom handshake models to pass, and the
+   `fence_handshake_fails_*` models show what a weaker order loses. Reason: the protocol is tokio's, adapted.
+5. **Miri runs without strict provenance.** `adaptif-gatotkaca-utils`' Treiber stack round-trips pointers through
+   exposed provenance (`treiber_stack.rs`, `expose_provenance`). Strict provenance rejects that; standard miri accepts
+   it with a warning and no undefined behaviour. Re-check when the utils version changes. Reason: a dependency's
+   design, which this crate does not own.
+6. **The utils version is set by hand.** `adaptif-gatotkaca-utils = "0.18.1"`. A bump changes the MPMC API and the
+   `GK_POOL_*` constants, so it is an upgrade task (`general/upgrade/version-delta-analyst.md`), not a number edit.
+7. **Commits only when the user asks, with no `Co-Authored-By` trailer.** Reason: user decision (2026-12-09). The
+   skill library's default, a commit at every finished phase, is not adopted here.
+8. **No performance claim without its measurement.** The crate has no benchmarks. A claim in the docs states its
+   numbers and how they were measured, or it is not made. Reason: the numbers in the original MPMC docs came from a
+   benchmark that is not in this repository, so they were removed.
+9. **Tested on Linux x86_64 only.** A statement about another platform needs a run on that platform first.
