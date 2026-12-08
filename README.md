@@ -59,7 +59,10 @@ let pool = DefaultThreadPool::builder()
 | `max_handles` | 64 | Handles that get their own ring. More share one locked queue. |
 | `thread_name` | `gk-blocking` | Thread name prefix; threads are named `<prefix>-<n>`. |
 | `stack_size` | std default | Stack size of the threads. |
-| `on_thread_start`, `on_thread_stop` | none | Hooks run on each worker thread. |
+| `on_thread_start`, `on_thread_stop` | none | Hooks run on each worker thread. A panic in a hook is caught. |
+
+`Duration::MAX` (or any duration too large to represent) for `keep_alive`, `spin` or
+`shutdown_timeout` means "no limit".
 
 ## Queue
 
@@ -75,7 +78,8 @@ its tasks in FIFO order. A burst beyond the ring's capacity spills into a locked
   once per thread that spawns often. A pool is `Send` but not `Sync`.
 - Shutdown starts when the last clone is dropped, or when `shutdown_timeout` is called. Running
   tasks finish. Queued mandatory tasks run. Other queued tasks are cancelled, and so are tasks
-  spawned afterwards.
+  spawned afterwards. `shutdown_timeout` called from one of the pool's own threads does not wait,
+  and returns `false`; called from another pool's thread, it waits.
 
 ```rust
 use std::time::Duration;

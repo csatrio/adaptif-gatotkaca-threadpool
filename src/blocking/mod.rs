@@ -152,7 +152,8 @@ impl DefaultThreadPool {
 
     /// Shut the pool down (for every clone) and wait up to `timeout` for its threads to exit.
     /// Running tasks finish, queued mandatory tasks run, the others are cancelled. Returns whether
-    /// all threads exited in time; always `false` when called from a pool thread.
+    /// all threads exited in time; always `false` when called from one of this pool's threads
+    /// (which cannot wait for itself). A timeout too large to represent waits as long as it takes.
     pub fn shutdown_timeout(&self, timeout: Duration) -> bool {
         self.handle.shared().shutdown(Some(timeout))
     }
@@ -250,7 +251,7 @@ impl BlockingPoolBuilder {
     }
 
     /// How long a thread beyond `core_threads` stays idle before it exits (default 10 s).
-    /// `None`: threads never exit.
+    /// `None`, or a duration too large to represent (`Duration::MAX`): threads never exit.
     #[must_use]
     pub fn keep_alive(mut self, keep_alive: Option<Duration>) -> Self {
         self.keep_alive = keep_alive;
@@ -259,7 +260,8 @@ impl BlockingPoolBuilder {
 
     /// How long an idle thread keeps looking for work before it parks (default 0). A parked
     /// thread costs a `futex` wake (a few µs) to reach; spinning trades CPU for that latency, for
-    /// short compute tasks.
+    /// short compute tasks. A duration too large to represent (`Duration::MAX`) spins until work
+    /// or the shutdown comes.
     #[must_use]
     pub fn spin(mut self, spin: Duration) -> Self {
         self.spin = spin;
@@ -295,7 +297,8 @@ impl BlockingPoolBuilder {
         self
     }
 
-    /// Run `f` on each worker thread when it starts, before it takes any task.
+    /// Run `f` on each worker thread when it starts, before it takes any task. A panic in `f` is
+    /// caught (the panic hook reports it), and the thread goes on to serve tasks.
     #[must_use]
     pub fn on_thread_start<F>(mut self, f: F) -> Self
     where
@@ -305,7 +308,8 @@ impl BlockingPoolBuilder {
         self
     }
 
-    /// Run `f` on each worker thread when it exits (keep-alive or shutdown).
+    /// Run `f` on each worker thread when it exits (keep-alive or shutdown). A panic in `f` is
+    /// caught (the panic hook reports it).
     #[must_use]
     pub fn on_thread_stop<F>(mut self, f: F) -> Self
     where

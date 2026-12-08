@@ -26,9 +26,18 @@
 //! that slept `keep_alive` exits if the pool is above `core_threads` and another worker sleeps.
 //!
 //! Shutdown: the shutdown bit lives in the state word, so the producer's load after a push also
-//! tells it the pool is gone (it then cancels what it pushed). Workers wake, fence, drain every
-//! lane (running mandatory jobs, dropping the others) and exit: a push whose producer did not see
-//! the bit fenced before the bit was set, so the drain after the worker's fence finds the job.
+//! tells it the pool is shutting down. Workers wake, fence, drain every lane (running mandatory
+//! jobs, dropping the others) and exit: a push whose producer did not see the bit fenced before
+//! the bit was set, so the drain after the worker's fence finds the job. What is still queued after
+//! a worker's drain was pushed by a producer that saw the bit, and is cancelled:
+//! - The last one to leave the live count (its read-modify-write takes `live` to 0) fences and
+//!   cancels every job left. A producer whose load still saw `live > 0` fenced before that
+//!   read-modify-write, so this drain finds its job.
+//! - A producer that sees the bit and `live == 0` cancels its own lane: nobody else will. (`live`
+//!   never rises again once the bit is set.)
+//!
+//! A producer that sees the bit while workers live does not drain its lane itself: the lane may
+//! hold mandatory jobs it queued before the shutdown, which the workers run.
 
 use std::{
     io,
@@ -123,7 +132,17 @@ impl Worker {
 
 #[cfg(not(loom))]
 thread_local! {
-    static IN_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// On a worker thread, the address of its pool's `Shared` (0 elsewhere). Compared, never
+    /// dereferenced: `shutdown` waits for any pool but the caller's own.
+    static IN_WORKER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Run a thread hook. A panic in it must not take the worker: the pool counts the worker, and
+/// producers rely on it to take their jobs. The panic hook has already reported it.
+fn run_hook(hook: &Option<super::Hook>) {
+    if let Some(f) = hook {
+        let _ = catch_unwind(AssertUnwindSafe(|| f()));
+    }
 }
 
 impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
@@ -164,14 +183,18 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
         State(self.state.load(Relaxed))
     }
 
-    /// After a push to `lane`: wake a worker if needed, or cancel the lane if the pool shut down.
+    /// After a push to `lane`: wake a worker if needed, or, once every worker has left a shut-down
+    /// pool, cancel the lane (see the module docs, "Shutdown").
     #[inline]
     fn after_push(&self, lane: &Q::Lane) {
         let state = self.state_after_publish();
         if state.is_shutdown() {
-            // Workers may be gone already: cancel what this producer queued.
-            // Safety: called by the lane's producer, from `PoolHandle::schedule`.
-            unsafe { self.queue.drain_lane(lane, drop_job) };
+            // While a worker is live, the last one to leave cancels the job (and the workers'
+            // drain still runs the mandatory jobs this lane queued before the shutdown).
+            if state.live() == 0 {
+                // Safety: called by the lane's producer, from `PoolHandle::schedule`.
+                unsafe { self.queue.drain_lane(lane, drop_job) };
+            }
         } else if state.should_wake() {
             self.wake_sleeper();
         }
@@ -254,6 +277,8 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
                 if prev.searching() == 1 && this.has_work_after_fence() {
                     this.notify_one();
                 }
+                // A shutdown may have begun since the count was taken: we may be the last to leave.
+                this.left(prev);
                 Err(e)
             }
         }
@@ -261,17 +286,13 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
 
     fn run_worker(this: GkArc<Self>, id: usize) {
         #[cfg(not(loom))]
-        IN_WORKER.with(|w| w.set(true));
-        if let Some(f) = &this.config.on_start {
-            f();
-        }
+        IN_WORKER.with(|w| w.set(std::ptr::from_ref::<Self>(&this).addr()));
+        run_hook(&this.config.on_start);
         // `on_stop` on every way out, a panic included.
         struct OnStop<'a>(&'a Option<super::Hook>);
         impl Drop for OnStop<'_> {
             fn drop(&mut self) {
-                if let Some(f) = self.0 {
-                    f();
-                }
+                run_hook(self.0);
             }
         }
         let shared = this.clone();
@@ -328,13 +349,14 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
     }
 
     fn spin_for_batch(&self, w: &mut Worker) -> Option<Q::Batch<'_>> {
-        let deadline = Instant::now() + self.config.spin;
+        // A spin too long for an `Instant` lasts until work or the shutdown comes.
+        let deadline = Instant::now().checked_add(self.config.spin);
         loop {
             spin_hint();
             if let Some(batch) = self.next_batch(w) {
                 return Some(batch);
             }
-            if Instant::now() >= deadline || self.state().is_shutdown() {
+            if deadline.is_some_and(|d| Instant::now() >= d) || self.state().is_shutdown() {
                 return None;
             }
         }
@@ -394,16 +416,16 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
             self.notify_one();
         }
 
-        let timed = self.config.keep_alive.is_some();
-        let start = timed.then(Instant::now);
-        let mut keep_deadline = self.config.keep_alive.zip(start).map(|(d, t)| t + d);
+        // `None`: no keep-alive, or one too long for an `Instant` (the worker never times out).
+        let keep_deadline_from = |now: Instant| self.config.keep_alive.and_then(|k| now.checked_add(k));
+        let mut keep_deadline = keep_deadline_from(Instant::now());
         loop {
             if sleeper.notified.swap(false, Acquire) {
                 // The waker counted us as unparked and searching.
                 w.searching = true;
                 break Parked::Woken;
             }
-            let now = timed.then(Instant::now);
+            let now = keep_deadline.map(|_| Instant::now());
             if let (Some(now), Some(d)) = (now, keep_deadline)
                 && now >= d
             {
@@ -421,7 +443,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
                     break Parked::Exit;
                 }
                 drop(sleepers);
-                keep_deadline = self.config.keep_alive.map(|k| now + k);
+                keep_deadline = keep_deadline_from(now);
                 continue;
             }
             let timeout = keep_deadline.zip(now).map(|(d, now)| d.saturating_duration_since(now));
@@ -446,19 +468,29 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
     /// A worker leaves. `searching`: `Some` for an unparked worker (shutdown), `None` for a
     /// sleeper whose count was already removed (keep-alive).
     fn exit(&self, id: usize, searching: Option<bool>) {
-        let last = match searching {
+        match searching {
             Some(searching) => {
                 let dec = LIVE_ONE + UNPARK_ONE + if searching { SEARCH_ONE } else { 0 };
-                State(self.state.fetch_sub(dec, SeqCst)).live() == 1
+                self.left(State(self.state.fetch_sub(dec, SeqCst)));
             }
-            None => false,
-        };
-        let mut threads = lock(&self.threads);
-        if searching.is_none() {
-            // Not shutting down: nobody will join us.
-            threads.handles.retain(|(i, _)| *i != id);
+            // Not shutting down (a keep-alive exit leaves at least `core_threads`): nobody will
+            // join us.
+            None => lock(&self.threads).handles.retain(|(i, _)| *i != id),
         }
-        if last && let Some(waiter) = threads.waiter.take() {
+    }
+
+    /// A live count was removed; `prev` is the state before. The last one to leave a shut-down
+    /// pool cancels what producers pushed after the workers' drain (module docs, "Shutdown"), then
+    /// wakes the thread waiting in [`shutdown`](Self::shutdown).
+    fn left(&self, prev: State) {
+        if !(prev.is_shutdown() && prev.live() == 1) {
+            return;
+        }
+        // Pairs with the producers' fence: a producer that saw `live > 0` fenced before our
+        // read-modify-write, so its job is visible here.
+        fence(SeqCst);
+        self.queue.drain_all(drop_job);
+        if let Some(waiter) = lock(&self.threads).waiter.take() {
             waiter.unpark();
         }
     }
@@ -493,10 +525,11 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
     pub(crate) fn shutdown(&self, timeout: Option<Duration>) -> bool {
         self.begin_shutdown();
         #[cfg(not(loom))]
-        if IN_WORKER.with(|w| w.get()) {
+        if IN_WORKER.with(|w| w.get()) == std::ptr::from_ref(self).addr() {
             return false;
         }
-        let deadline = timeout.map(|d| Instant::now() + d);
+        // A timeout too large for an `Instant` waits as long as it takes.
+        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
         let parker = Parker::new();
         lock(&self.threads).waiter = Some(parker.unparker());
         loop {

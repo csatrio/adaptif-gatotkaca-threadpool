@@ -215,6 +215,28 @@ fn shutdown_races_push() {
     });
 }
 
+/// A mandatory job queued before the shutdown runs, even when its handle pushes again while the
+/// shutdown begins; the later job runs or is cancelled, and is never left in the queue.
+#[test]
+fn shutdown_keeps_earlier_mandatory_job() {
+    model(|| {
+        let (ran_m, canceled_m) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (ran_l, canceled_l) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        // Nobody waits on these: the outcome is checked after the shutdown.
+        let unused = Parker::new();
+        let handle = pool(1);
+        handle.schedule(TestJob::new(&ran_m, &canceled_m, &unused, true));
+        let shutter = {
+            let handle = handle.clone();
+            thread::spawn(move || assert!(handle.shared().shutdown(None)))
+        };
+        handle.schedule(TestJob::new(&ran_l, &canceled_l, &unused, false));
+        shutter.join().unwrap();
+        assert_eq!((ran_m.load(SeqCst), canceled_m.load(SeqCst)), (1, 0));
+        assert_eq!(ran_l.load(SeqCst) + canceled_l.load(SeqCst), 1);
+    });
+}
+
 gk_arc_struct! {
     struct Cells {
         first: UnsafeCell<usize>,

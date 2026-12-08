@@ -78,6 +78,75 @@ fn shutdown_cancels_queued_tasks_and_runs_mandatory_ones() {
     assert!(err.is_cancelled());
 }
 
+/// A mandatory task queued before the shutdown still runs when the same handle spawns again after
+/// the shutdown began: the late spawn cancels only itself.
+#[test]
+fn spawn_after_shutdown_keeps_earlier_mandatory_tasks() {
+    let pool = DefaultThreadPool::builder().core_threads(1).max_threads(1).build().unwrap();
+    let (release, gate) = mpsc::channel::<()>();
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    let held = pool.spawn(move || {
+        started_tx.send(()).unwrap();
+        gate.recv().is_ok()
+    });
+    started_rx.recv().unwrap();
+    let mandatory = pool.spawn_mandatory(|| "mandatory");
+    // Begins the shutdown without waiting: the only worker is held by the gate.
+    assert!(!pool.shutdown_timeout(Duration::ZERO));
+    let late = pool.spawn(|| "late");
+    release.send(()).unwrap();
+
+    assert!(futures::executor::block_on(held).unwrap());
+    assert_eq!(futures::executor::block_on(mandatory).unwrap(), "mandatory");
+    assert!(futures::executor::block_on(late).unwrap_err().is_cancelled());
+}
+
+/// A task on one pool can shut down another pool and wait for it.
+#[test]
+fn shutdown_of_another_pool_from_a_worker_waits() {
+    let outer = DefaultThreadPool::new(1);
+    let waited = outer.spawn(|| {
+        let inner = DefaultThreadPool::new(1);
+        inner.shutdown_timeout(Duration::from_secs(5))
+    });
+    assert!(futures::executor::block_on(waited).unwrap());
+}
+
+/// Run `f` on a helper thread and fail if it takes longer than 5 s (a pool that lost its worker
+/// would hang the test instead).
+fn within_5s<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || tx.send(f()).unwrap());
+    rx.recv_timeout(Duration::from_secs(5)).expect("the pool hung")
+}
+
+/// `Duration::MAX` reads as "forever" for every duration option, and does not take a worker down.
+#[test]
+fn duration_max_means_forever() {
+    let keep = DefaultThreadPool::builder().core_threads(1).max_threads(2).keep_alive(Some(Duration::MAX)).build().unwrap();
+    let spin = DefaultThreadPool::builder().core_threads(1).max_threads(2).spin(Duration::MAX).build().unwrap();
+    // Let the workers reach their idle path before the first task.
+    std::thread::sleep(Duration::from_millis(50));
+    let (k, s) = (keep.spawn(|| 1), spin.spawn(|| 2));
+    assert_eq!(within_5s(move || (futures::executor::block_on(k).unwrap(), futures::executor::block_on(s).unwrap())), (1, 2));
+    assert!(within_5s(move || keep.shutdown_timeout(Duration::MAX)));
+}
+
+/// A panic in a thread hook is caught: the worker still serves tasks, and the pool shuts down.
+#[test]
+fn panicking_thread_hooks_keep_the_worker() {
+    let pool = DefaultThreadPool::builder()
+        .core_threads(1)
+        .max_threads(1)
+        .on_thread_start(|| panic!("start hook"))
+        .on_thread_stop(|| panic!("stop hook"))
+        .build()
+        .unwrap();
+    let task = pool.spawn(|| 3);
+    assert_eq!(within_5s(move || futures::executor::block_on(task).unwrap()), 3);
+    assert!(within_5s(move || pool.shutdown_timeout(Duration::from_secs(5))));
+}
+
 /// A task spawned after shutdown began is cancelled, not run.
 #[test]
 fn spawn_after_shutdown_is_cancelled() {
