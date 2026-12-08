@@ -8,6 +8,7 @@ use std::{fmt, io, sync::Arc, time::Duration};
 
 use crate::task::{JoinHandle, Runnable, new_task};
 
+pub(crate) mod gk_arc;
 mod idle;
 #[cfg(all(test, loom))]
 mod loom_tests;

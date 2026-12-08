@@ -41,9 +41,10 @@ use std::{
 use crossbeam_utils::CachePadded;
 
 use super::{
+    gk_arc::{GkArc, gk_arc, gk_arc_struct},
     idle::{LIVE_ONE, SEARCH_ONE, SHUTDOWN, State, UNPARK_ONE},
     queue::{JobQueue, Pop},
-    sync::{Arc, AtomicBool, AtomicU64, AtomicUsize, Mutex, Parker, Unparker, fence, lock, spin_hint, thread},
+    sync::{AtomicBool, AtomicU64, AtomicUsize, Mutex, Parker, Unparker, fence, lock, spin_hint, thread},
 };
 
 /// A unit of work the pool runs. Dropping it without running it cancels it.
@@ -67,10 +68,12 @@ pub(crate) struct Config {
     pub(crate) on_stop: Option<super::Hook>,
 }
 
-struct Sleeper {
-    unparker: Unparker,
-    /// Set (under the sleeper lock) by whoever takes this worker off the list.
-    notified: AtomicBool,
+gk_arc_struct! {
+    struct Sleeper {
+        unparker: Unparker,
+        /// Set (under the sleeper lock) by whoever takes this worker off the list.
+        notified: AtomicBool,
+    }
 }
 
 struct Threads {
@@ -80,16 +83,18 @@ struct Threads {
     waiter: Option<Unparker>,
 }
 
-pub(crate) struct Shared<J, Q> {
-    state: CachePadded<AtomicU64>,
-    queue: Q,
-    /// Parked workers, the most recently parked last.
-    sleepers: Mutex<Vec<Arc<Sleeper>>>,
-    threads: Mutex<Threads>,
-    /// Producer handles alive; the last one to drop shuts the pool down.
-    handles: AtomicUsize,
-    config: Config,
-    _job: PhantomData<fn(J)>,
+gk_arc_struct! {
+    pub(crate) struct Shared<J, Q> {
+        state: CachePadded<AtomicU64>,
+        queue: Q,
+        /// Parked workers, the most recently parked last.
+        sleepers: Mutex<Vec<GkArc<Sleeper>>>,
+        threads: Mutex<Threads>,
+        /// Producer handles alive; the last one to drop shuts the pool down.
+        handles: AtomicUsize,
+        config: Config,
+        _job: PhantomData<fn(J)>,
+    }
 }
 
 enum Parked {
@@ -125,7 +130,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
     /// Start a pool with `core_threads` workers (at least one).
     pub(crate) fn start(queue: Q, config: Config) -> io::Result<PoolHandle<J, Q>> {
         let core = config.core_threads.max(1);
-        let shared = Arc::new(Shared {
+        let shared = gk_arc!(Shared {
             state: CachePadded::new(AtomicU64::new(0)),
             queue,
             sleepers: Mutex::new(Vec::new()),
@@ -215,7 +220,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
     // ===== threads =====
 
     /// Start one more worker, unless at `max_threads` or shutting down (`Ok(false)`).
-    fn spawn_worker(this: &Arc<Self>) -> io::Result<bool> {
+    fn spawn_worker(this: &GkArc<Self>) -> io::Result<bool> {
         // Count it first, as live, unparked and searching: producers rely on it to find the job.
         let mut cur = this.state.load(Relaxed);
         loop {
@@ -254,7 +259,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
         }
     }
 
-    fn run_worker(this: Arc<Self>, id: usize) {
+    fn run_worker(this: GkArc<Self>, id: usize) {
         #[cfg(not(loom))]
         IN_WORKER.with(|w| w.set(true));
         if let Some(f) = &this.config.on_start {
@@ -272,7 +277,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
         let shared = this.clone();
         let _on_stop = OnStop(&shared.config.on_stop);
         let parker = Parker::new();
-        let sleeper = Arc::new(Sleeper { unparker: parker.unparker(), notified: AtomicBool::new(false) });
+        let sleeper = gk_arc!(Sleeper { unparker: parker.unparker(), notified: AtomicBool::new(false) });
         let mut w = Worker { searching: true, rng: (id as u32).wrapping_mul(0x9e37_79b9) | 1 };
         loop {
             if this.state().is_shutdown() {
@@ -345,7 +350,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
         true
     }
 
-    fn run_batch(this: &Arc<Self>, batch: Q::Batch<'_>, w: &mut Worker) {
+    fn run_batch(this: &GkArc<Self>, batch: Q::Batch<'_>, w: &mut Worker) {
         if w.searching {
             w.searching = false;
             let prev = State(this.state.fetch_sub(SEARCH_ONE, SeqCst));
@@ -370,7 +375,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
         }
     }
 
-    fn park(&self, parker: &Parker, sleeper: &Arc<Sleeper>, w: &mut Worker) -> Parked {
+    fn park(&self, parker: &Parker, sleeper: &GkArc<Sleeper>, w: &mut Worker) -> Parked {
         let was_last_searcher = {
             let mut sleepers = lock(&self.sleepers);
             // `begin_shutdown` sets the bit before it takes this lock to wake every sleeper:
@@ -409,7 +414,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
                 }
                 let s = self.state();
                 if !s.is_shutdown() && s.live() > self.config.core_threads && sleepers.len() > 1 {
-                    if let Some(i) = sleepers.iter().position(|x| Arc::ptr_eq(x, sleeper)) {
+                    if let Some(i) = sleepers.iter().position(|x| GkArc::ptr_eq(x, sleeper)) {
                         sleepers.remove(i);
                     }
                     self.state.fetch_sub(LIVE_ONE, SeqCst);
@@ -538,7 +543,7 @@ fn drop_job<J>(job: J) {
 pub(crate) struct PoolHandle<J: Job, Q: JobQueue<J>> {
     // Dropped before `shared`: a lane may point into the queue.
     lane: std::cell::OnceCell<Q::Lane>,
-    shared: Arc<Shared<J, Q>>,
+    shared: GkArc<Shared<J, Q>>,
 }
 
 impl<J: Job, Q: JobQueue<J>> PoolHandle<J, Q> {

@@ -41,6 +41,8 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
 - `src/blocking/pool.rs`: workers, the wake, growth and shutdown protocol. It runs over any `JobQueue`.
 - `src/blocking/queue.rs`: the `JobQueue` trait, the ring queue (`RingQueue`), and the locked `Inject` list.
 - `src/blocking/idle.rs`: the packed state word (searching, unparked, live, shutdown).
+- `src/blocking/gk_arc.rs`: `GkArc`, the intrusive `u32` reference counter, and its macros. Crate-private. The
+  pool shares `Shared` and each `Sleeper` through it.
 - `src/blocking/sync.rs`: std or loom primitives, chosen by `cfg(loom)`.
 - `src/blocking/loom_tests.rs`: loom models, compiled only with `--cfg loom`.
 - `tests/pool.rs`: integration tests of the public API only.
@@ -59,8 +61,8 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
 | Docs, broken links fail | `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` |
 | MSRV (Rust 1.88) | `cargo +1.88 test` |
 | Package check, no upload | `cargo publish --dry-run` (add `--allow-dirty` while uncommitted) |
-| Loom models: pool, queue, idle, sync | `RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=2 CARGO_TARGET_DIR=target/loom cargo test --lib --release blocking::loom_tests` |
-| Miri: queue, task | `MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" cargo +nightly miri test --lib -- blocking::queue task::` |
+| Loom models: pool, queue, idle, sync, gk_arc | `RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=2 CARGO_TARGET_DIR=target/loom cargo test --lib --release blocking::loom_tests` |
+| Miri: queue, task, gk_arc | `MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" cargo +nightly miri test --lib -- blocking::queue blocking::gk_arc task::` |
 
 "Done" means the format check, clippy with `-D warnings`, and `cargo test` pass. A change to the code the loom
 models or miri cover also runs those (about 40 s and 60 s here). Miri needs the nightly `miri` component. The miri
@@ -75,7 +77,7 @@ both read):
   `rust/silent-failure-hunter.md`; `general/pr-test-analyzer.md` + `rust/pr-test-analyzer.md`;
   `general/code-simplifier.md` + `rust/code-simplifier.md`.
 - **A design or plan**: `general/architecture-critic.md`.
-- **`unsafe`** (`queue.rs`, `task.rs`): `rust/unsafe/unsafe-auditor.md`, and `rust/unsafe/miri-tests.md` for
+- **`unsafe`** (`queue.rs`, `task.rs`, `gk_arc.rs`): `rust/unsafe/unsafe-auditor.md`, and `rust/unsafe/miri-tests.md` for
   its tests.
 - **Atomics and the wake protocol** (`pool.rs`, `idle.rs`, `queue.rs`): `general/concurrency/shared-state-reviewer.md` +
   `rust/concurrency/lock-free-reviewer.md`; the loom models: `rust/concurrency/loom-models.md`.

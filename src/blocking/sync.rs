@@ -5,7 +5,7 @@
 mod imp {
     pub(crate) use std::{
         sync::{
-            Arc, Mutex, MutexGuard,
+            Mutex, MutexGuard,
             atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, fence},
         },
         thread,
