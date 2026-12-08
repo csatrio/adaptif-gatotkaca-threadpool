@@ -5,7 +5,10 @@
 //! RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=2 CARGO_TARGET_DIR=target/loom \
 //!     cargo test --lib --release blocking::loom_tests
 
-use std::sync::atomic::Ordering::{self, Acquire, Relaxed, Release, SeqCst};
+use std::{
+    future::Future,
+    sync::atomic::Ordering::{self, Acquire, Relaxed, Release, SeqCst},
+};
 
 use super::{
     gk_arc::{GkArc, gk_arc, gk_arc_struct},
@@ -55,9 +58,14 @@ impl Drop for TestJob {
 
 /// A fixed pool of `threads` workers on rings of 2 jobs, no keep-alive, no spin.
 fn pool(threads: usize) -> PoolHandle<TestJob, RingQueue<TestJob>> {
+    elastic_pool(threads, threads)
+}
+
+/// A pool of `core` workers that grows to `max`, on rings of 2 jobs, no keep-alive, no spin.
+fn elastic_pool(core: usize, max: usize) -> PoolHandle<TestJob, RingQueue<TestJob>> {
     let config = Config {
-        core_threads: threads,
-        max_threads: threads,
+        core_threads: core,
+        max_threads: max,
         keep_alive: None,
         spin: std::time::Duration::ZERO,
         thread_name: "loom-blocking".into(),
@@ -65,7 +73,7 @@ fn pool(threads: usize) -> PoolHandle<TestJob, RingQueue<TestJob>> {
         on_start: None,
         on_stop: None,
     };
-    Shared::start(RingQueue::new(2, 2), config).unwrap()
+    Shared::start(RingQueue::new(2), config).unwrap()
 }
 
 fn model(f: impl Fn() + Sync + Send + 'static) {
@@ -76,28 +84,37 @@ fn model(f: impl Fn() + Sync + Send + 'static) {
     builder.check(f);
 }
 
-/// Every job is taken exactly once, through the overflow too, and a stealer sees a lane's jobs
-/// in order.
+/// Take every job left, once no steal or growth can be in flight (all other threads joined).
+fn drain_after_join(q: &RingQueue<usize>) -> Vec<usize> {
+    let mut rest = Vec::new();
+    loop {
+        match q.pop(0).map(|mut b| b.next().unwrap()) {
+            Pop::Taken(j) => rest.push(j),
+            Pop::Busy => panic!("a lane is busy with no other thread left"),
+            Pop::Empty => return rest,
+        }
+    }
+}
+
+/// Two stealers race the producer, whose third push grows the ring (2 slots): every job is
+/// taken exactly once, and a stealer sees a lane's jobs in order. A stealer takes jobs until it
+/// finds none, or another thread busy (claim or growth in flight) and stops: no retry loop, so
+/// loom explores the races, not schedules of spinning threads.
 #[test]
 fn ring_steal_once() {
     model(|| {
-        let q = Arc::new(RingQueue::<usize>::new(1, 2));
+        let q = Arc::new(RingQueue::<usize>::new(2));
         let lane = q.register();
         let stealers: Vec<_> = (0..2)
             .map(|_| {
                 let q = q.clone();
                 thread::spawn(move || {
                     let mut got = Vec::new();
-                    loop {
-                        match q.pop(0).map(|mut b| b.next().unwrap()) {
-                            Pop::Taken(j) => got.push(j),
-                            Pop::Busy => thread::yield_now(),
-                            Pop::Empty => {
-                                assert!(got.windows(2).all(|w| w[0] < w[1]), "{got:?}");
-                                return got;
-                            }
-                        }
+                    while let Pop::Taken(j) = q.pop(0).map(|mut b| b.next().unwrap()) {
+                        got.push(j);
                     }
+                    assert!(got.windows(2).all(|w| w[0] < w[1]), "{got:?}");
+                    got
                 })
             })
             .collect();
@@ -105,15 +122,35 @@ fn ring_steal_once() {
             unsafe { q.push(&lane, j) };
         }
         let mut all: Vec<usize> = stealers.into_iter().flat_map(|s| s.join().unwrap()).collect();
-        loop {
-            match q.pop(0).map(|mut b| b.next().unwrap()) {
-                Pop::Taken(j) => all.push(j),
-                Pop::Busy => thread::yield_now(),
-                Pop::Empty => break,
-            }
-        }
+        all.extend(drain_after_join(&q));
         all.sort_unstable();
         assert_eq!(all, [0, 1, 2]);
+    });
+}
+
+/// The producer grows a full ring (2 slots, a third push) while a stealer makes one attempt: no
+/// job is lost, duplicated or read from a freed slot array, and the lane stays FIFO.
+#[test]
+fn ring_grow_races_steal() {
+    model(|| {
+        let q = Arc::new(RingQueue::<usize>::new(2));
+        let lane = q.register();
+        unsafe { q.push(&lane, 0) };
+        unsafe { q.push(&lane, 1) };
+        let stealer = {
+            let q = q.clone();
+            thread::spawn(move || match q.pop(0).map(|mut b| b.next().unwrap()) {
+                Pop::Taken(j) => Some(j),
+                // The producer is growing the ring.
+                Pop::Busy => None,
+                Pop::Empty => panic!("two jobs were queued before the stealer started"),
+            })
+        };
+        // Full unless the stealer already took one: this push may grow the ring.
+        unsafe { q.push(&lane, 2) };
+        let mut all: Vec<usize> = stealer.join().unwrap().into_iter().collect();
+        all.extend(drain_after_join(&q));
+        assert_eq!(all, [0, 1, 2], "each job once, in the lane's order");
     });
 }
 
@@ -193,6 +230,24 @@ fn two_workers_two_jobs() {
     });
 }
 
+/// The only worker takes a job while nobody sleeps, so it starts a second worker (a slot claimed,
+/// its handle stored by the spawner) while the shutdown begins: both jobs run, and `shutdown`
+/// joins every thread, the one being started included (loom fails a model that leaves a thread
+/// running).
+#[test]
+fn growth_races_shutdown() {
+    model(|| {
+        let (ran, canceled) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let done = Parker::new();
+        let handle = elastic_pool(1, 2);
+        handle.schedule(TestJob::new(&ran, &canceled, &done, true));
+        handle.schedule(TestJob::new(&ran, &canceled, &done, true));
+        assert!(handle.shared().shutdown(None));
+        // Mandatory jobs queued before the shutdown run.
+        assert_eq!((ran.load(SeqCst), canceled.load(SeqCst)), (2, 0));
+    });
+}
+
 /// A push racing the shutdown: the job runs (pushed before, mandatory) or is canceled (pushed
 /// after), and is never left in the queue.
 #[test]
@@ -234,6 +289,51 @@ fn shutdown_keeps_earlier_mandatory_job() {
         shutter.join().unwrap();
         assert_eq!((ran_m.load(SeqCst), canceled_m.load(SeqCst)), (1, 0));
         assert_eq!(ran_l.load(SeqCst) + canceled_l.load(SeqCst), 1);
+    });
+}
+
+/// A task's run races its handle's wait (`block_on`, which registers a waker and parks): the
+/// output arrives, and the waiter is woken (a lost wake-up is a loom deadlock).
+#[test]
+fn task_run_races_join() {
+    model(|| {
+        let (task, handle) = crate::task::new_task(|| 7usize);
+        let runner = thread::spawn(move || task.run());
+        let joiner = thread::spawn(move || loom::future::block_on(handle).unwrap());
+        runner.join().unwrap();
+        assert_eq!(joiner.join().unwrap(), 7);
+    });
+}
+
+/// A task's cancellation races its handle's wait: the handle resolves cancelled.
+#[test]
+fn task_cancel_races_join() {
+    model(|| {
+        let (task, handle) = crate::task::new_task(|| 7usize);
+        let canceller = thread::spawn(move || task.cancel());
+        let joiner = thread::spawn(move || loom::future::block_on(handle).unwrap_err().is_cancelled());
+        canceller.join().unwrap();
+        assert!(joiner.join().unwrap());
+    });
+}
+
+/// The handle replaces its waker (polled once with a no-op waker, then waited on with another)
+/// while the task runs: the second waker is not lost.
+#[test]
+fn task_waker_swap_races_run() {
+    model(|| {
+        let (task, mut handle) = crate::task::new_task(|| 7usize);
+        let runner = thread::spawn(move || task.run());
+        let joiner = thread::spawn(move || {
+            let noop = futures::task::noop_waker();
+            let first = std::pin::Pin::new(&mut handle).poll(&mut std::task::Context::from_waker(&noop));
+            match first {
+                std::task::Poll::Ready(out) => out.unwrap(),
+                std::task::Poll::Pending => loom::future::block_on(handle).unwrap(),
+            }
+        });
+        runner.join().unwrap();
+        assert_eq!(joiner.join().unwrap(), 7);
     });
 }
 

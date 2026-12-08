@@ -17,9 +17,12 @@ keywords = ["thread-pool", "blocking", "lock-free", "spawn-blocking"]
 crossbeam-utils = "0.8"
 
 [dev-dependencies]
+# Benchmarks (`benches/`): `cargo_bench_support` only; the default `rayon` feature would add threads.
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 futures = "0.3"
-# Used by the `blocking::loom_tests` models, compiled only with `--cfg loom`.
-loom = "0.7.2"
+# Used by the `blocking::loom_tests` models, compiled only with `--cfg loom`. `futures`: its
+# `block_on`, for the task models (adds no dependency).
+loom = { version = "0.7.2", features = ["futures"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
@@ -29,3 +32,7 @@ missing_docs = "warn"
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
 missing_safety_doc = "deny"
+
+[[bench]]
+name = "pool"
+harness = false

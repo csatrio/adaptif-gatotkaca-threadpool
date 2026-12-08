@@ -1,8 +1,9 @@
 # AGENTS.md: adaptif-gatotkaca-threadpool
 
 A Rust library crate (no binary): the blocking thread pool of adaptif-gatotkaca, standalone. Each pool handle queues
-its tasks in a bounded ring. Before you touch it: the lock-free code (`src/blocking/pool.rs`, `queue.rs`, `idle.rs`)
-is checked by loom and miri, not only by the unit tests, and it must not depend on any async runtime.
+its tasks in its own growing ring, and no mutex is taken anywhere (Rules, item 12). Before you touch it: the
+lock-free code (`src/task.rs`, `src/blocking/pool.rs`, `queue.rs`, `slots.rs`, `idle.rs`) is checked by loom and
+miri, not only by the unit tests, and it must not depend on any async runtime.
 
 Status (2026-12-09): initial set-up of the standalone crate. The MPMC queue and the `adaptif-gatotkaca-utils`
 dependency were removed the same day; `crossbeam-utils` replaces the latter. Not released, so breaking changes are
@@ -35,17 +36,24 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
 - `Cargo.toml`: package, dependencies and the lint levels (`[lints]`). Lint levels are set here, not in code.
 - `rustfmt.toml`: formatter configuration.
 - `src/lib.rs`: crate root. Re-exports the public API and includes `README.md` as the crate docs.
-- `src/task.rs`: `JoinHandle`, `JoinError`, and the one-shot task slot shared by the queue and the handle.
+- `src/task.rs`: `JoinHandle`, `JoinError`, and the task: one allocation shared by the queue's `RunHandle` and the
+  handle, its cells handed over by an atomic state word (tokio's join-waker protocol).
 - `src/blocking/mod.rs`: `DefaultThreadPool`, `BlockingPoolBuilder`, `BlockingPoolStats`, and the queue's
   `BlockingTask` wrapper. Public API changes start here.
 - `src/blocking/pool.rs`: workers, the wake, growth and shutdown protocol. It runs over any `JobQueue`.
-- `src/blocking/queue.rs`: the `JobQueue` trait, the ring queue (`RingQueue`), and the locked `Inject` list.
+- `src/blocking/queue.rs`: the `JobQueue` trait and the ring queue (`RingQueue`): a growing ring per producer, in a
+  lane table that grows in chunks.
+- `src/blocking/slots.rs`: the worker slot table and its bitmaps (slots in use, claimable sleepers), and each slot's
+  `JoinHandle` cell.
 - `src/blocking/idle.rs`: the packed state word (searching, unparked, live, shutdown).
 - `src/blocking/gk_arc.rs`: `GkArc`, the intrusive `u32` reference counter, and its macros. Crate-private. The
-  pool shares `Shared` and each `Sleeper` through it.
-- `src/blocking/sync.rs`: std or loom primitives, chosen by `cfg(loom)`.
+  pool shares `Shared` through it.
+- `src/blocking/sync.rs`: std or loom primitives, chosen by `cfg(loom)`. Its loom `Parker` is the one mutex in the
+  repository, and it is not shipped.
 - `src/blocking/loom_tests.rs`: loom models, compiled only with `--cfg loom`.
 - `tests/pool.rs`: integration tests of the public API only.
+- `benches/pool.rs`: criterion benchmarks of the public API; each case leans on one part of the synchronisation (its
+  doc comment says which).
 - `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`: the license texts, and Tokio's notice (the wake protocol and ring
   queue are inspired by Tokio). Keep them with every copy of the code.
 - New queue: a file in `src/blocking/` that implements `JobQueue`, with `#[cfg(test)]` tests beside it.
@@ -61,11 +69,12 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
 | Docs, broken links fail | `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` |
 | MSRV (Rust 1.88) | `cargo +1.88 test` |
 | Package check, no upload | `cargo publish --dry-run` (add `--allow-dirty` while uncommitted) |
-| Loom models: pool, queue, idle, sync, gk_arc | `RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=2 CARGO_TARGET_DIR=target/loom cargo test --lib --release blocking::loom_tests` |
-| Miri: queue, task, gk_arc | `MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" cargo +nightly miri test --lib -- blocking::queue blocking::gk_arc task::` |
+| Loom models: pool, queue, task, idle, sync, gk_arc | `RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=2 CARGO_TARGET_DIR=target/loom cargo test --lib --release blocking::loom_tests` |
+| Miri: queue, slots, task, gk_arc, and the pool's unit tests that start a pool | `MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" cargo +nightly miri test --lib -- blocking::queue blocking::gk_arc blocking::slots task:: blocking::tests::spawn_returns_the_output blocking::tests::panic_is_a_join_error blocking::tests::dropped_task` |
+| Benchmarks | `cargo bench --bench pool` (`-- --save-baseline <name>` on one revision, `-- --baseline <name>` on the other) |
 
 "Done" means the format check, clippy with `-D warnings`, and `cargo test` pass. A change to the code the loom
-models or miri cover also runs those (about 40 s and 60 s here). Miri needs the nightly `miri` component. The miri
+models or miri cover also runs those (about 50 s each here). Miri needs the nightly `miri` component. The miri
 command runs with strict provenance on (Rules, item 5). Report only the runs you did.
 
 ## Skills
@@ -113,13 +122,18 @@ This file outranks every skill page.
    `JoinError`. The crate is unreleased, so a rename or removal needs no version bump yet. After the first release it
    is breaking: a version bump and a note in the README. A new public item needs docs (`missing_docs`). Reason:
    standalone library, user decision (2026-12-09). `BlockingQueue` was removed on 2026-12-09, with the MPMC queue.
-2. **No async runtime dependency.** The library depends on no async runtime crate. `futures` and `loom` are
-   dev-dependencies, for the tests, doctests and loom models only. Reason: the crate must stand alone, user decision
-   (2026-12-09). `loom` moved from a `cfg(loom)` dependency to a dev-dependency on 2026-12-09, user decision.
-3. **Lock-free changes need loom.** A change to the wake protocol (`pool.rs`, `idle.rs`), the ring (`queue.rs`) or
-   the fences runs the loom models. A model that fails is a finding, not a flake. Reason: lost wake-ups and stranded
+2. **No async runtime dependency.** The library depends on no async runtime crate. `futures`, `loom` and
+   `criterion` are dev-dependencies, for the tests, doctests, loom models and benchmarks only. Reason: the crate must
+   stand alone, user decision (2026-12-09). `loom` moved from a `cfg(loom)` dependency to a dev-dependency on
+   2026-12-09, user decision; its `futures` feature (no extra dependency) gives the task models `block_on`.
+   `criterion` (only `cargo_bench_support`: its default `rayon` would add threads to the measurements) came on
+   2026-12-09, user decision.
+3. **Lock-free changes need loom.** A change to the wake protocol (`pool.rs`, `idle.rs`, `slots.rs`), the ring
+   (`queue.rs`), the task's state word (`task.rs`) or the fences runs the loom models. A model that fails is a finding, not a flake. Reason: lost wake-ups and stranded
    jobs appear only in some interleavings. At set-up all 7 models passed, including the two `should_panic` ones,
-   which show that the models catch the weaker fences.
+   which show that the models catch the weaker fences. On 2026-12-09, after the mutexes went, there are 16. Model
+   threads make one attempt and stop on `Busy` rather than retry: two threads spinning on `Busy` make loom explore
+   unbounded schedules (it reports "maximum number of branches") without any real livelock.
 4. **The `SeqCst` fences and read-modify-writes are load-bearing.** `state_after_publish`, `has_work_after_fence` and
    the state changes in `pool.rs` depend on them. Weakening one needs the loom handshake models to pass, and the
    `fence_handshake_fails_*` models show what a weaker order loses. Reason: the protocol is tokio's, adapted.
@@ -131,9 +145,10 @@ This file outranks every skill page.
    edit. This replaces the former `adaptif-gatotkaca-utils` rule (2026-12-09).
 7. **Commits only when the user asks, with no `Co-Authored-By` trailer.** Reason: user decision (2026-12-09). The
    skill library's default, a commit at every finished phase, is not adopted here.
-8. **No performance claim without its measurement.** The crate has no benchmarks. A claim in the docs states its
-   numbers and how they were measured, or it is not made. Reason: the numbers in the original MPMC docs came from a
-   benchmark that is not in this repository, so they were removed.
+8. **No performance claim without its measurement.** A claim in the docs states its numbers and how they were
+   measured (`benches/pool.rs`, the machine, the comparison), or it is not made. Reason: the numbers in the original
+   MPMC docs came from a benchmark that is not in this repository, so they were removed. The benchmarks were added on
+   2026-12-09.
 9. **Tested on Linux x86_64 only.** A statement about another platform needs a run on that platform first.
 10. **MSRV is 1.88.** The pool code uses let-chains, which need 1.88, and `rust-version` says so. Check it with
     `cargo +1.88 test` (verified 2026-12-09). The MSRV-aware resolver in the lock file keeps the dev-dependencies
@@ -144,3 +159,9 @@ This file outranks every skill page.
     published, and the user asked for eventfd's layout (2026-12-09). The copyright in `LICENSE-MIT` is PT Adaptif
     Sinergi Dinamis, as in eventfd. Tokio's notice stays in `NOTICE`, because the design is inspired by Tokio.
     The code is the project's own work: do not add attribution to any other project (user instruction, 2026-12-09).
+12. **No mutex in the shipped code.** No `Mutex`, `RwLock` or lock-like spin loop guards shared data: task, queue,
+    sleepers, threads and the shutdown waiter all hand over with atomics (`task.rs`, `queue.rs`, `slots.rs`,
+    `pool.rs` module docs). The one mutex is loom's `Parker` stand-in in `sync.rs`, under `cfg(loom)`. A short wait
+    for another thread's two-step operation (a steal's claim, a ring's growth, a spawner storing a `JoinHandle`) is
+    allowed where the docs name it. Reason: user decision (2026-12-09), to remove all the mutexes for performance;
+    measured with `benches/pool.rs`.

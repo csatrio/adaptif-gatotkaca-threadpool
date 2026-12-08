@@ -13,7 +13,8 @@ Developed and maintained by **[PT Adaptif Sinergi Dinamis](https://adaptif.co.id
 the closure's output that any executor can await. The pool uses only `std` threads and atomics, plus
 `crossbeam-utils` for cache-line padding.
 
-Each pool handle queues its tasks in its own bounded ring.
+Each pool handle queues its tasks in its own ring. No mutex is taken on any path: spawning, running,
+waking, parking, growing and shutting down use atomics only.
 
 ## Quick start
 
@@ -55,8 +56,7 @@ let pool = DefaultThreadPool::builder()
 | `max_threads` | 512 | Most threads. Blocking work needs more threads than cores. |
 | `keep_alive` | 10 s | Idle time after which a thread beyond `core_threads` exits. `None`: never. |
 | `spin` | 0 | How long an idle thread looks for work before it parks. |
-| `queue_capacity` | 256 | Ring size per handle, rounded up to a power of two (2 to 65536). |
-| `max_handles` | 64 | Handles that get their own ring. More share one locked queue. |
+| `queue_capacity` | 256 | Initial ring size per handle, rounded up to a power of two (2 to 65536). A full ring doubles. |
 | `thread_name` | `gk-blocking` | Thread name prefix; threads are named `<prefix>-<n>`. |
 | `stack_size` | std default | Stack size of the threads. |
 | `on_thread_start`, `on_thread_stop` | none | Hooks run on each worker thread. A panic in a hook is caught. |
@@ -66,9 +66,10 @@ let pool = DefaultThreadPool::builder()
 
 ## Queue
 
-Each pool handle has its own bounded ring, inspired by tokio's work-stealing run queue. A worker
-takes one task at a time, so a worker blocked in a long call holds no other task. Each handle runs
-its tasks in FIFO order. A burst beyond the ring's capacity spills into a locked overflow list.
+Each pool handle has its own ring, inspired by tokio's work-stealing run queue. A worker takes one
+task at a time, so a worker blocked in a long call holds no other task. Each handle runs its tasks in
+FIFO order. A burst beyond the ring's capacity doubles it; a ring keeps the size of its largest burst
+until the pool is dropped. Every handle gets its own ring, however many there are.
 
 ## Handles, spawning and shutdown
 
@@ -114,7 +115,8 @@ None. The crate has no Cargo features.
 ## Limitations
 
 - Tested on Linux x86_64 only.
-- The crate has no benchmarks, so its performance is not measured here.
+- The benchmarks (`benches/pool.rs`, run with `cargo bench --bench pool`) measure one machine; no
+  numbers are quoted here.
 
 ## MSRV
 

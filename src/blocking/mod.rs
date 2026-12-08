@@ -6,7 +6,7 @@
 
 use std::{fmt, io, sync::Arc, time::Duration};
 
-use crate::task::{JoinHandle, Runnable, new_task};
+use crate::task::{JoinHandle, RunHandle, new_task};
 
 pub(crate) mod gk_arc;
 mod idle;
@@ -14,7 +14,8 @@ mod idle;
 mod loom_tests;
 mod pool;
 mod queue;
-mod sync;
+mod slots;
+pub(crate) mod sync;
 
 use self::{
     pool::{Config, Job, PoolHandle, Shared},
@@ -26,7 +27,7 @@ pub(crate) type Hook = Arc<dyn Fn() + Send + Sync>;
 
 /// One closure on its way to a worker. Dropping it unrun cancels its [`JoinHandle`].
 pub(crate) struct BlockingTask {
-    task: Option<Arc<dyn Runnable>>,
+    task: Option<RunHandle>,
     /// From [`DefaultThreadPool::spawn_mandatory`]: run even when still queued at shutdown.
     mandatory: bool,
 }
@@ -195,7 +196,6 @@ pub struct BlockingPoolBuilder {
     keep_alive: Option<Duration>,
     spin: Duration,
     queue_capacity: usize,
-    max_handles: usize,
     thread_name: String,
     stack_size: Option<usize>,
     on_thread_start: Option<Hook>,
@@ -210,7 +210,6 @@ impl fmt::Debug for BlockingPoolBuilder {
             .field("keep_alive", &self.keep_alive)
             .field("spin", &self.spin)
             .field("queue_capacity", &self.queue_capacity)
-            .field("max_handles", &self.max_handles)
             .field("thread_name", &self.thread_name)
             .field("stack_size", &self.stack_size)
             .finish_non_exhaustive()
@@ -225,7 +224,6 @@ impl Default for BlockingPoolBuilder {
             keep_alive: Some(Duration::from_secs(10)),
             spin: Duration::ZERO,
             queue_capacity: 256,
-            max_handles: 64,
             thread_name: "gk-blocking".into(),
             stack_size: None,
             on_thread_start: None,
@@ -268,18 +266,11 @@ impl BlockingPoolBuilder {
         self
     }
 
-    /// Tasks each handle's ring holds before it spills into a locked overflow list (default 256,
-    /// rounded up to a power of two, 2..=65536).
+    /// Tasks each handle's ring holds at first (default 256, rounded up to a power of two,
+    /// 2..=65536). A full ring doubles; it keeps the size of its largest burst.
     #[must_use]
     pub fn queue_capacity(mut self, n: usize) -> Self {
         self.queue_capacity = n;
-        self
-    }
-
-    /// Pool handles that get their own ring (default 64); more share one locked queue.
-    #[must_use]
-    pub fn max_handles(mut self, n: usize) -> Self {
-        self.max_handles = n;
         self
     }
 
@@ -332,9 +323,8 @@ impl BlockingPoolBuilder {
             on_start: self.on_thread_start,
             on_stop: self.on_thread_stop,
         };
-        let lanes = self.max_handles.clamp(1, 4096);
         let capacity = self.queue_capacity.clamp(MIN_RING, MAX_RING).next_power_of_two();
-        let handle = Shared::start(RingQueue::new(lanes, capacity), config)?;
+        let handle = Shared::start(RingQueue::new(capacity), config)?;
         Ok(DefaultThreadPool { handle })
     }
 }

@@ -126,12 +126,6 @@ impl<T: Intrusive> GkArc<T> {
         &self.gk_count().0
     }
 
-    /// Whether both point to the same allocation.
-    #[inline]
-    pub(crate) fn ptr_eq(this: &Self, other: &Self) -> bool {
-        this.ptr == other.ptr
-    }
-
     /// Give up one share, and return the allocation if it was the last.
     ///
     /// # Safety
@@ -166,6 +160,12 @@ impl<T: Intrusive> GkArc<T> {
 /// move one to the block above when code needs it.
 #[cfg(test)]
 impl<T: Intrusive> GkArc<T> {
+    /// Whether both point to the same allocation.
+    #[inline]
+    pub(crate) fn ptr_eq(this: &Self, other: &Self) -> bool {
+        this.ptr == other.ptr
+    }
+
     /// The number of owners. Another thread can change it at any time.
     #[inline]
     pub(crate) fn strong_count(this: &Self) -> u32 {

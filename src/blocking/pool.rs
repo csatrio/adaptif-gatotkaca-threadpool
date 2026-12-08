@@ -3,14 +3,12 @@
 //!
 //! Wake protocol (tokio's, `multi_thread/{idle,worker}.rs`):
 //! - A producer pushes, then issues a `SeqCst` fence and loads the state (relaxed). If nobody
-//!   searches and someone sleeps, it takes the most recently parked worker off the sleeper list
-//!   (LIFO: warm caches; the oldest ones time out) and unparks it, counting it as unparked and
-//!   searching. The producer writes nothing shared beyond its own lane, so producers on different
-//!   handles do not bounce the state word's cache line between them.
+//!   searches and someone sleeps, it wakes a sleeper (see "Sleepers"), counting it as unparked
+//!   and searching. The producer writes nothing shared beyond its own lane unless it wakes someone,
+//!   so producers on different handles do not bounce the state word's cache line between them.
 //! - A worker with nothing to do becomes a searcher (at most about half the workers search),
-//!   scans, and parks: under the sleeper lock it leaves the unparked (and searching) count and
-//!   joins the list. The last searcher to park re-checks the queue and wakes a worker if a job
-//!   slipped in. A searcher that finds a job leaves the searching count; if it was the last one
+//!   scans, and parks: it becomes claimable, then leaves the unparked (and searching) count. The
+//!   last searcher to park re-checks the queue and wakes a worker if a job slipped in. A searcher that finds a job leaves the searching count; if it was the last one
 //!   and more jobs are queued, it wakes the next worker.
 //! - Both sides order themselves with `SeqCst` fences: the worker changes the state word with a
 //!   read-modify-write, then fences before it looks at the queue again (`has_work_after_fence`).
@@ -20,13 +18,43 @@
 //!   followed by such a re-check (parking, finding work, a failed thread start), so a job a
 //!   producer left to the searchers is never stranded.
 //!
+//! Sleepers, without a lock. Each worker owns a slot of a fixed table of `max_threads` (claimed
+//! in the `used` bitmap, so `max_threads` also caps the threads); a parked worker that can be
+//! woken has its bit set in the `sleeping` bitmap. Invariant: set sleeping bits >= workers counted
+//! as sleeping (`live - unparked`) + wakes counted but not yet delivered. So:
+//! - A parking worker sets its bit, then leaves the unparked count (`SeqCst` read-modify-writes).
+//!   A waker may claim the bit in between; the worker then finds itself notified, and the counts
+//!   still agree (the waker added the unparked count the worker removed).
+//! - A waker first counts the wake on the state word (a CAS, only if nobody searches and someone
+//!   sleeps), then clears the lowest sleeping bit (passes over the bitmap until one is found: the
+//!   invariant says one is there), copies that slot's unparker, sets `notified` and unparks. The
+//!   worker leaves the pool only after it was notified, or after clearing its own bit, so a slot is
+//!   never reused while a waker reads it. The lowest bit is chosen so that the same workers keep
+//!   being reused and the others time out.
+//! - A worker idle for `keep_alive` leaves the live count with a CAS (only above `core_threads`
+//!   and with another sleeper counted), then clears its own bit. If a waker cleared it first, the
+//!   worker was woken after all: it takes its live count back and waits for the notification.
+//!   (`max_threads` is not exceeded meanwhile: the `used` bitmap caps the threads.)
+//!
+//! Threads, without a lock: each slot keeps the `JoinHandle` of its last occupant, guarded by a
+//! state word (empty, busy, ready). The spawner owns it (busy) from before the thread starts until
+//! the handle is stored; `shutdown` joins every ready handle once `live` is 0, waiting out a busy
+//! one. (The new worker's live count keeps `live > 0` until that thread leaves, so `shutdown`
+//! never finds the cell empty while the thread runs.)
+//! A worker that exits on keep-alive leaves its handle to be joined by `shutdown` or dropped by
+//! the slot's next spawner. The thread waiting in `shutdown` is registered in an `AtomicPtr`; a
+//! second caller polls.
+//!
 //! Growth (no thread is ever started on a producer's thread): a searcher that finds a job while no
 //! worker sleeps starts one more (counted as searching until it parks or finds work). So while the
 //! pool is below `max_threads`, a producer always finds a sleeper or a searcher. Shrinking: a worker
 //! that slept `keep_alive` exits if the pool is above `core_threads` and another worker sleeps.
 //!
 //! Shutdown: the shutdown bit lives in the state word, so the producer's load after a push also
-//! tells it the pool is shutting down. Workers wake, fence, drain every lane (running mandatory
+//! tells it the pool is shutting down. `begin_shutdown` sets it, then clears every sleeping bit
+//! and notifies those workers. A worker that parks meanwhile learns of the shutdown from its own
+//! decrement of the unparked count (it returns the old state): it then takes its bit back, or, if
+//! the sweep (or a waker) took it, waits for the notification. Workers wake, fence, drain every lane (running mandatory
 //! jobs, dropping the others) and exit: a push whose producer did not see the bit fenced before
 //! the bit was set, so the drain after the worker's fence finds the job. What is still queued after
 //! a worker's drain was pushed by a producer that saw the bit, and is cancelled:
@@ -37,13 +65,19 @@
 //!   never rises again once the bit is set.)
 //!
 //! A producer that sees the bit while workers live does not drain its lane itself: the lane may
-//! hold mandatory jobs it queued before the shutdown, which the workers run.
+//! hold mandatory jobs it queued before the shutdown, which the workers run. (A worker leaving on
+//! keep-alive just as the shutdown begins may take its live count back after `live` reached 0; it
+//! then drains and leaves again, as the last one.)
 
 use std::{
     io,
     marker::PhantomData,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
+    ptr,
+    sync::{
+        Arc,
+        atomic::Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
+    },
     time::{Duration, Instant},
 };
 
@@ -53,7 +87,8 @@ use super::{
     gk_arc::{GkArc, gk_arc, gk_arc_struct},
     idle::{LIVE_ONE, SEARCH_ONE, SHUTDOWN, State, UNPARK_ONE},
     queue::{JobQueue, Pop},
-    sync::{AtomicBool, AtomicU64, AtomicUsize, Mutex, Parker, Unparker, fence, lock, spin_hint, thread},
+    slots::{Bitmap, Slot},
+    sync::{AtomicPtr, AtomicU64, AtomicUsize, Parker, Unparker, fence, spin_hint, thread},
 };
 
 /// A unit of work the pool runs. Dropping it without running it cancels it.
@@ -78,27 +113,19 @@ pub(crate) struct Config {
 }
 
 gk_arc_struct! {
-    struct Sleeper {
-        unparker: Unparker,
-        /// Set (under the sleeper lock) by whoever takes this worker off the list.
-        notified: AtomicBool,
-    }
-}
-
-struct Threads {
-    handles: Vec<(usize, thread::JoinHandle<()>)>,
-    next_id: usize,
-    /// Thread waiting in `shutdown` for the last worker to exit.
-    waiter: Option<Unparker>,
-}
-
-gk_arc_struct! {
     pub(crate) struct Shared<J, Q> {
         state: CachePadded<AtomicU64>,
         queue: Q,
-        /// Parked workers, the most recently parked last.
-        sleepers: Mutex<Vec<GkArc<Sleeper>>>,
-        threads: Mutex<Threads>,
+        /// One per possible worker (`max_threads`).
+        slots: Box<[Slot]>,
+        /// Slots occupied by a worker.
+        used: Bitmap,
+        /// Parked workers a waker may claim (module docs, "Sleepers").
+        sleeping: Bitmap,
+        /// Number for the next worker thread's name.
+        next_name: AtomicUsize,
+        /// The thread waiting in `shutdown` for the last worker to leave: from `Arc::into_raw`.
+        waiter: AtomicPtr<Unparker>,
         /// Producer handles alive; the last one to drop shuts the pool down.
         handles: AtomicUsize,
         config: Config,
@@ -152,8 +179,11 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
         let shared = gk_arc!(Shared {
             state: CachePadded::new(AtomicU64::new(0)),
             queue,
-            sleepers: Mutex::new(Vec::new()),
-            threads: Mutex::new(Threads { handles: Vec::new(), next_id: 0, waiter: None }),
+            slots: (0..config.max_threads).map(|_| Slot::new()).collect(),
+            used: Bitmap::new(config.max_threads),
+            sleeping: Bitmap::new(config.max_threads),
+            next_name: AtomicUsize::new(0),
+            waiter: AtomicPtr::new(ptr::null_mut()),
             handles: AtomicUsize::new(1),
             config,
             _job: PhantomData,
@@ -208,24 +238,44 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
     }
 
     fn wake_sleeper(&self) {
-        let sleeper = {
-            let mut sleepers = lock(&self.sleepers);
-            // Re-check under the lock (another producer may have woken one already).
-            if !self.state().should_wake() {
+        // Count the wake first: it wakes as an unparked searcher. The CAS re-checks the condition
+        // (another producer may have woken one already).
+        let mut cur = self.state.load(SeqCst);
+        loop {
+            if !State(cur).should_wake() {
                 return;
             }
-            let Some(sleeper) = sleepers.pop() else {
+            match self.state.compare_exchange_weak(cur, cur + UNPARK_ONE + SEARCH_ONE, SeqCst, SeqCst) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        // A sleeping bit is there for this wake (module docs, "Sleepers"); a pass may miss one
+        // that moves, so look until found. At shutdown the sweep takes (and counts) them all.
+        loop {
+            if let Some(i) = self.sleeping.take_lowest() {
+                self.notify_slot(i);
                 return;
-            };
-            // It wakes as an unparked searcher.
-            self.state.fetch_add(UNPARK_ONE + SEARCH_ONE, SeqCst);
-            // A swap, not a store: every write to the flag is then one read-modify-write chain
-            // (the same on hardware; loom orders a plain store against a concurrent swap only
-            // partially and would see the worker's earlier `swap(false)` land after it).
-            sleeper.notified.swap(true, Release);
-            sleeper
-        };
-        sleeper.unparker.unpark();
+            }
+            if self.state().is_shutdown() {
+                self.state.fetch_sub(UNPARK_ONE + SEARCH_ONE, SeqCst);
+                return;
+            }
+            spin_hint();
+        }
+    }
+
+    /// Wake the worker of slot `i`, whose sleeping bit this thread cleared.
+    fn notify_slot(&self, i: usize) {
+        let slot = &self.slots[i];
+        // SAFETY: we cleared the occupant's sleeping bit and have not notified it yet.
+        let unparker = unsafe { slot.unparker() };
+        // A swap, not a store: every write to the flag is then one read-modify-write chain (the
+        // same on hardware; loom orders a plain store against a concurrent swap only partially
+        // and would see the worker's earlier `swap(false)` land after it). From here the worker
+        // may leave, and its slot be reused: `unparker` is our own copy.
+        slot.notified.swap(true, Release);
+        unparker.unpark();
     }
 
     // ===== worker side =====
@@ -244,11 +294,28 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
 
     /// Start one more worker, unless at `max_threads` or shutting down (`Ok(false)`).
     fn spawn_worker(this: &GkArc<Self>) -> io::Result<bool> {
+        // A slot first: it caps the threads at `max_threads`, even while a worker leaving on
+        // keep-alive has already left the live count.
+        let Some(i) = this.used.claim_clear() else {
+            return Ok(false);
+        };
+        let slot = &this.slots[i];
+        // Own the handle cell before the thread starts. `shutdown` joins once `live` reaches 0,
+        // which our count below prevents until the new thread leaves, after it started: so
+        // `shutdown` finds the cell busy or ready, never empty (module docs, "Threads"). Taking it
+        // before the count also lets us give up early if a shutdown is joining it.
+        if !slot.begin_store() {
+            this.used.clear(i);
+            return Ok(false);
+        }
         // Count it first, as live, unparked and searching: producers rely on it to find the job.
         let mut cur = this.state.load(Relaxed);
         loop {
             let s = State(cur);
             if s.is_shutdown() || s.live() >= this.config.max_threads {
+                // SAFETY: after our `begin_store`.
+                unsafe { slot.end_store(None) };
+                this.used.clear(i);
                 return Ok(false);
             }
             let next = cur + LIVE_ONE + UNPARK_ONE + SEARCH_ONE;
@@ -257,21 +324,21 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
                 Err(actual) => cur = actual,
             }
         }
-        let mut threads = lock(&this.threads);
-        let id = threads.next_id;
-        threads.next_id += 1;
+        let id = this.next_name.fetch_add(1, Relaxed);
         let mut builder = thread::Builder::new().name(format!("{}-{}", this.config.thread_name, id));
         if let Some(size) = this.config.stack_size {
             builder = builder.stack_size(size);
         }
         let shared = this.clone();
-        match builder.spawn(move || Self::run_worker(shared, id)) {
+        match builder.spawn(move || Self::run_worker(shared, i, id)) {
             Ok(handle) => {
-                threads.handles.push((id, handle));
+                // SAFETY: after our `begin_store`.
+                unsafe { slot.end_store(Some(handle)) };
                 Ok(true)
             }
             Err(e) => {
-                drop(threads);
+                // SAFETY: after our `begin_store`.
+                unsafe { slot.end_store(None) };
                 let prev = State(this.state.fetch_sub(LIVE_ONE + UNPARK_ONE + SEARCH_ONE, SeqCst));
                 // We counted as a searcher: if we were the last, a job may wait for nobody.
                 if prev.searching() == 1 && this.has_work_after_fence() {
@@ -279,31 +346,34 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
                 }
                 // A shutdown may have begun since the count was taken: we may be the last to leave.
                 this.left(prev);
+                this.used.clear(i);
                 Err(e)
             }
         }
     }
 
-    fn run_worker(this: GkArc<Self>, id: usize) {
+    fn run_worker(this: GkArc<Self>, slot: usize, id: usize) {
         #[cfg(not(loom))]
         IN_WORKER.with(|w| w.set(std::ptr::from_ref::<Self>(&this).addr()));
         run_hook(&this.config.on_start);
-        // `on_stop` on every way out, a panic included.
-        struct OnStop<'a>(&'a Option<super::Hook>);
-        impl Drop for OnStop<'_> {
+        // On every way out, a panic included: `on_stop`, then the slot is free (its last use).
+        struct Leave<'a, J: Job, Q: JobQueue<J>>(&'a Shared<J, Q>, usize);
+        impl<J: Job, Q: JobQueue<J>> Drop for Leave<'_, J, Q> {
             fn drop(&mut self) {
-                run_hook(self.0);
+                run_hook(&self.0.config.on_stop);
+                self.0.used.clear(self.1);
             }
         }
         let shared = this.clone();
-        let _on_stop = OnStop(&shared.config.on_stop);
+        let _leave = Leave(&shared, slot);
         let parker = Parker::new();
-        let sleeper = gk_arc!(Sleeper { unparker: parker.unparker(), notified: AtomicBool::new(false) });
+        // SAFETY: we occupy the slot and have not set its sleeping bit yet.
+        unsafe { this.slots[slot].set_unparker(parker.unparker()) };
         let mut w = Worker { searching: true, rng: (id as u32).wrapping_mul(0x9e37_79b9) | 1 };
         loop {
             if this.state().is_shutdown() {
                 this.drain();
-                this.exit(id, Some(w.searching));
+                this.exit(w.searching);
                 return;
             }
             if let Some(batch) = this.next_batch(&mut w) {
@@ -327,12 +397,10 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
                 Self::run_batch(&this, batch, &mut w);
                 continue;
             }
-            match this.park(&parker, &sleeper, &mut w) {
+            match this.park(&parker, slot, &mut w) {
                 Parked::Woken | Parked::Shutdown => {}
-                Parked::Exit => {
-                    this.exit(id, None);
-                    return;
-                }
+                // Our counts are already removed; `_leave` frees the slot.
+                Parked::Exit => return,
             }
         }
     }
@@ -397,22 +465,23 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
         }
     }
 
-    fn park(&self, parker: &Parker, sleeper: &GkArc<Sleeper>, w: &mut Worker) -> Parked {
-        let was_last_searcher = {
-            let mut sleepers = lock(&self.sleepers);
-            // `begin_shutdown` sets the bit before it takes this lock to wake every sleeper:
-            // either we see the bit here, or it sees us on the list.
-            if self.state().is_shutdown() {
+    fn park(&self, parker: &Parker, slot: usize, w: &mut Worker) -> Parked {
+        let notified = &self.slots[slot].notified;
+        // Claimable first, then counted as sleeping (module docs, "Sleepers").
+        self.sleeping.set(slot);
+        let dec = UNPARK_ONE + if w.searching { SEARCH_ONE } else { 0 };
+        let prev = State(self.state.fetch_sub(dec, SeqCst));
+        let was_searching = std::mem::replace(&mut w.searching, false);
+        if prev.is_shutdown() {
+            // The sweep may have passed before our bit was set. Take it back, unless someone
+            // claimed it: then the notification is on its way.
+            if self.sleeping.clear(slot) {
+                self.state.fetch_add(dec, SeqCst);
+                w.searching = was_searching;
                 return Parked::Shutdown;
             }
-            let dec = UNPARK_ONE + if w.searching { SEARCH_ONE } else { 0 };
-            let prev = State(self.state.fetch_sub(dec, SeqCst));
-            sleepers.push(sleeper.clone());
-            w.searching && prev.searching() == 1
-        };
-        w.searching = false;
-        // A job pushed while we searched did not wake anyone (we were searching): look again.
-        if was_last_searcher && self.has_work_after_fence() {
+        } else if was_searching && prev.searching() == 1 && self.has_work_after_fence() {
+            // A job pushed while we searched did not wake anyone (we were searching): look again.
             self.notify_one();
         }
 
@@ -420,7 +489,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
         let keep_deadline_from = |now: Instant| self.config.keep_alive.and_then(|k| now.checked_add(k));
         let mut keep_deadline = keep_deadline_from(Instant::now());
         loop {
-            if sleeper.notified.swap(false, Acquire) {
+            if notified.swap(false, Acquire) {
                 // The waker counted us as unparked and searching.
                 w.searching = true;
                 break Parked::Woken;
@@ -429,25 +498,35 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
             if let (Some(now), Some(d)) = (now, keep_deadline)
                 && now >= d
             {
-                // Slept `keep_alive` without a wake: exit if the pool can spare us.
-                let mut sleepers = lock(&self.sleepers);
-                if sleeper.notified.load(Acquire) {
-                    continue;
-                }
-                let s = self.state();
-                if !s.is_shutdown() && s.live() > self.config.core_threads && sleepers.len() > 1 {
-                    if let Some(i) = sleepers.iter().position(|x| GkArc::ptr_eq(x, sleeper)) {
-                        sleepers.remove(i);
+                // Slept `keep_alive` without a wake: leave if the pool can spare us.
+                if self.leave_live_count() {
+                    if self.sleeping.clear(slot) {
+                        break Parked::Exit;
                     }
-                    self.state.fetch_sub(LIVE_ONE, SeqCst);
-                    break Parked::Exit;
+                    // A waker claimed us meanwhile: we were woken after all.
+                    self.state.fetch_add(LIVE_ONE, SeqCst);
                 }
-                drop(sleepers);
                 keep_deadline = keep_deadline_from(now);
                 continue;
             }
             let timeout = keep_deadline.zip(now).map(|(d, now)| d.saturating_duration_since(now));
             parker.park(timeout);
+        }
+    }
+
+    /// A sleeper that timed out leaves the live count, if the pool is above `core_threads`, another
+    /// worker is counted as sleeping, and no shutdown began.
+    fn leave_live_count(&self) -> bool {
+        let mut cur = self.state.load(SeqCst);
+        loop {
+            let s = State(cur);
+            if s.is_shutdown() || s.live() <= self.config.core_threads || s.sleeping() <= 1 {
+                return false;
+            }
+            match self.state.compare_exchange_weak(cur, cur - LIVE_ONE, SeqCst, SeqCst) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
         }
     }
 
@@ -465,18 +544,10 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
         });
     }
 
-    /// A worker leaves. `searching`: `Some` for an unparked worker (shutdown), `None` for a
-    /// sleeper whose count was already removed (keep-alive).
-    fn exit(&self, id: usize, searching: Option<bool>) {
-        match searching {
-            Some(searching) => {
-                let dec = LIVE_ONE + UNPARK_ONE + if searching { SEARCH_ONE } else { 0 };
-                self.left(State(self.state.fetch_sub(dec, SeqCst)));
-            }
-            // Not shutting down (a keep-alive exit leaves at least `core_threads`): nobody will
-            // join us.
-            None => lock(&self.threads).handles.retain(|(i, _)| *i != id),
-        }
+    /// An unparked worker leaves at shutdown.
+    fn exit(&self, searching: bool) {
+        let dec = LIVE_ONE + UNPARK_ONE + if searching { SEARCH_ONE } else { 0 };
+        self.left(State(self.state.fetch_sub(dec, SeqCst)));
     }
 
     /// A live count was removed; `prev` is the state before. The last one to leave a shut-down
@@ -490,7 +561,10 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
         // read-modify-write, so its job is visible here.
         fence(SeqCst);
         self.queue.drain_all(drop_job);
-        if let Some(waiter) = lock(&self.threads).waiter.take() {
+        let waiter = self.waiter.swap(ptr::null_mut(), AcqRel);
+        if !waiter.is_null() {
+            // SAFETY: from `Arc::into_raw` in `shutdown`; the swap gave this thread that reference.
+            let waiter = unsafe { Arc::from_raw(waiter) };
             waiter.unpark();
         }
     }
@@ -502,19 +576,18 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
         if self.state.fetch_or(SHUTDOWN, SeqCst) & SHUTDOWN != 0 {
             return false;
         }
-        let woken = {
-            let mut sleepers = lock(&self.sleepers);
-            let n = sleepers.len() as u64;
-            if n > 0 {
-                self.state.fetch_add(n * (UNPARK_ONE + SEARCH_ONE), SeqCst);
+        for w in 0..self.sleeping.word_count() {
+            let bits = self.sleeping.take_word(w);
+            if bits == 0 {
+                continue;
             }
-            for s in sleepers.iter() {
-                s.notified.swap(true, Release);
+            // Count them as unparked searchers before they wake (and leave those counts).
+            self.state.fetch_add(u64::from(bits.count_ones()) * (UNPARK_ONE + SEARCH_ONE), SeqCst);
+            let mut rest = bits;
+            while rest != 0 {
+                self.notify_slot(w * 64 + rest.trailing_zeros() as usize);
+                rest &= rest - 1;
             }
-            std::mem::take(&mut *sleepers)
-        };
-        for s in woken {
-            s.unparker.unpark();
         }
         true
     }
@@ -531,30 +604,43 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
         // A timeout too large for an `Instant` waits as long as it takes.
         let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
         let parker = Parker::new();
-        lock(&self.threads).waiter = Some(parker.unparker());
-        loop {
+        // Register to be woken by the last worker to leave. The waiter keeps its own reference,
+        // so the address stays ours while we may compare it below. If another caller is
+        // registered, poll instead.
+        let me = Arc::new(parker.unparker());
+        let mine = Arc::into_raw(me.clone()).cast_mut();
+        let registered = self.waiter.compare_exchange(ptr::null_mut(), mine, AcqRel, Acquire).is_ok();
+        if !registered {
+            // SAFETY: from `Arc::into_raw` just above, not shared.
+            drop(unsafe { Arc::from_raw(mine) });
+        }
+        let poll = (!registered).then_some(Duration::from_millis(1));
+        let in_time = loop {
             if self.state().live() == 0 {
-                break;
+                break true;
             }
             match deadline {
-                None => parker.park(None),
+                None => parker.park(poll),
                 Some(d) => {
                     let now = Instant::now();
                     if now >= d {
-                        lock(&self.threads).waiter = None;
-                        return false;
+                        break false;
                     }
-                    parker.park(Some(d - now));
+                    parker.park(Some(poll.map_or(d - now, |p| p.min(d - now))));
                 }
             }
-        }
-        let handles = {
-            let mut threads = lock(&self.threads);
-            threads.waiter = None;
-            std::mem::take(&mut threads.handles)
         };
-        for (_, handle) in handles {
-            let _ = handle.join();
+        // Unregister, unless the last worker took the registration (and drops it).
+        if registered && self.waiter.compare_exchange(mine, ptr::null_mut(), AcqRel, Acquire).is_ok() {
+            // SAFETY: the reference the registration held; `me` keeps the address from reuse.
+            drop(unsafe { Arc::from_raw(mine) });
+        }
+        drop(me);
+        if !in_time {
+            return false;
+        }
+        for slot in self.slots.iter() {
+            slot.join();
         }
         true
     }

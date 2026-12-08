@@ -1,14 +1,11 @@
-//! std or loom primitives for the blocking pool. Build with `--cfg loom` to run the model tests
+//! std or loom primitives for the blocking pool. The std side has no mutex. Build with `--cfg loom` to run the model tests
 //! (`blocking::loom_tests`) against loom's versions.
 
 #[cfg(not(loom))]
 mod imp {
     pub(crate) use std::{
-        sync::{
-            Mutex, MutexGuard,
-            atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, fence},
-        },
-        thread,
+        sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, fence},
+        thread::{self, yield_now},
     };
 
     /// A busy-wait step (another thread is in the middle of a two-step operation).
@@ -75,17 +72,18 @@ mod imp {
     pub(crate) use loom::{
         cell::UnsafeCell,
         sync::{
-            Arc, Mutex, MutexGuard,
+            Arc, Mutex,
             atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, fence},
         },
-        thread,
+        thread::{self, yield_now},
     };
 
     pub(crate) fn spin_hint() {
         loom::thread::yield_now();
     }
 
-    // A flag under a mutex and condvar: loom turns an `unpark` of a thread blocked on a mutex
+    // The one mutex left, in the loom models only (the shipped `Parker` is `thread::park`): a flag
+    // under a mutex and condvar, because loom turns an `unpark` of a thread blocked on a mutex
     // into a spurious mutex wake (and fails), where std just keeps the token.
     struct Inner {
         token: Mutex<bool>,
@@ -125,10 +123,3 @@ mod imp {
 }
 
 pub(crate) use imp::*;
-
-/// Lock, ignoring poison: every critical section of the pool leaves its data consistent, and jobs
-/// run outside of them.
-#[inline]
-pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
-}
