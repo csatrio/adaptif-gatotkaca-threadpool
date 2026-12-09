@@ -2,16 +2,8 @@
 //! count that lives inside the value, and no weak pointers.
 //!
 //! Declare the type with [`gk_arc_struct!`], which adds the count, and create it with
-//! [`gk_arc!`]. Dispatch is static: no trait object is involved.
-//!
-//! ```text
-//! gk_arc_struct! {
-//!     struct Node { id: u32 }
-//! }
-//! let a = gk_arc!(Node { id: 1 });
-//! let b = a.clone();
-//! assert_eq!(GkArc::strong_count(&b), 2);
-//! ```
+//! [`gk_arc!`]. Dispatch is static: no trait object is involved. The public example is on
+//! [`GkArc`].
 //!
 //! Invariants:
 //! - In a shared allocation the count is the number of owners: live [`GkArc`]s plus pointers from
@@ -42,13 +34,20 @@ const MAX_REFS: u32 = i32::MAX as u32;
 ///
 /// It takes no part in the value it is in: all counts compare equal and hash to nothing, and a
 /// clone is a new count of 1. So the struct around it can derive those traits.
-pub(crate) struct GkCount(AtomicU32);
+pub struct GkCount(AtomicU32);
 
 impl GkCount {
     /// The count of a value with one owner.
     #[inline]
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self(AtomicU32::new(1))
+    }
+}
+
+impl Default for GkCount {
+    /// The same as [`GkCount::new`]: a count of 1.
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -93,15 +92,31 @@ impl Hash for GkCount {
 /// # Safety
 /// `gk_count` must return the same [`GkCount`] on every call, one stored inline in `self` as a
 /// field that no code replaces through `&self`.
-pub(crate) unsafe trait Intrusive {
+pub unsafe trait Intrusive {
     /// The count inside `self`.
     fn gk_count(&self) -> &GkCount;
 }
 
 /// A shared owner of a `T` that counts its owners in itself. One pointer wide, one allocation.
 ///
-/// As with `Arc`, the functions take no `self`, so they do not hide the methods of `T`.
-pub(crate) struct GkArc<T: Intrusive> {
+/// As with `Arc`, the functions take no `self`, so they do not hide the methods of `T`. Declare
+/// the struct with [`gk_arc_struct!`](crate::gk_arc_struct) and create the handle with
+/// [`gk_arc!`](crate::gk_arc). The struct must be declared in the crate that calls `gk_arc!`,
+/// because the count field is `pub(crate)`.
+///
+/// ```
+/// use adaptif_gatotkaca_threadpool::{GkArc, gk_arc, gk_arc_struct};
+///
+/// gk_arc_struct! {
+///     struct Node { id: u32 }
+/// }
+///
+/// let a = gk_arc!(Node { id: 1 });
+/// let b = a.clone();
+/// assert_eq!(GkArc::strong_count(&b), 2);
+/// assert_eq!(b.id, 1);
+/// ```
+pub struct GkArc<T: Intrusive> {
     ptr: NonNull<T>,
     /// A `GkArc` owns a `T`: it may drop it.
     _owns: PhantomData<T>,
@@ -116,7 +131,7 @@ unsafe impl<T: Intrusive + Send + Sync> Sync for GkArc<T> {}
 impl<T: Intrusive> GkArc<T> {
     /// Move `value` to the heap, with one owner. [`gk_arc!`] is the short form.
     #[inline]
-    pub(crate) fn new(value: T) -> Self {
+    pub fn new(value: T) -> Self {
         // `value` is owned, so its count is 1 (module invariants).
         Self { ptr: NonNull::from(Box::leak(Box::new(value))), _owns: PhantomData }
     }
@@ -160,32 +175,30 @@ impl<T: Intrusive> GkArc<T> {
     }
 }
 
-/// The rest of `Arc`'s functions. The pool calls none of them, so they are built for tests only:
-/// move one to the block above when code needs it.
-#[cfg(test)]
+/// The functions of `Arc` that the pool does not call, public like the rest.
 impl<T: Intrusive> GkArc<T> {
     /// Whether both point to the same allocation.
     #[inline]
-    pub(crate) fn ptr_eq(this: &Self, other: &Self) -> bool {
+    pub fn ptr_eq(this: &Self, other: &Self) -> bool {
         this.ptr == other.ptr
     }
 
     /// The number of owners. Another thread can change it at any time.
     #[inline]
-    pub(crate) fn strong_count(this: &Self) -> u32 {
+    pub fn strong_count(this: &Self) -> u32 {
         this.count().load(Relaxed)
     }
 
     /// The address of the value, valid while an owner exists.
     #[inline]
-    pub(crate) fn as_ptr(this: &Self) -> *const T {
+    pub fn as_ptr(this: &Self) -> *const T {
         this.ptr.as_ptr()
     }
 
     /// Give up the handle but keep its share of the count. Take it back with
     /// [`from_raw`](Self::from_raw), or the value leaks.
     #[inline]
-    pub(crate) fn into_raw(this: Self) -> *const T {
+    pub fn into_raw(this: Self) -> *const T {
         Self::as_ptr(&std::mem::ManuallyDrop::new(this))
     }
 
@@ -194,7 +207,7 @@ impl<T: Intrusive> GkArc<T> {
     /// # Safety
     /// `ptr` must come from `into_raw`, and each `into_raw` is taken back at most once.
     #[inline]
-    pub(crate) unsafe fn from_raw(ptr: *const T) -> Self {
+    pub unsafe fn from_raw(ptr: *const T) -> Self {
         // SAFETY: the caller got `ptr` from `into_raw`, which returns a non-null pointer.
         let ptr = unsafe { NonNull::new_unchecked(ptr.cast_mut()) };
         Self { ptr, _owns: PhantomData }
@@ -202,7 +215,7 @@ impl<T: Intrusive> GkArc<T> {
 
     /// `&mut` to the value, if this is its only owner.
     #[inline]
-    pub(crate) fn get_mut(this: &mut Self) -> Option<&mut T> {
+    pub fn get_mut(this: &mut Self) -> Option<&mut T> {
         // `Acquire` pairs with the `Release` decrement of the owners that left.
         if this.count().load(Acquire) != 1 {
             return None;
@@ -213,7 +226,7 @@ impl<T: Intrusive> GkArc<T> {
     }
 
     /// `&mut` to the value, first cloning it into a new allocation if it has other owners.
-    pub(crate) fn make_mut(this: &mut Self) -> &mut T
+    pub fn make_mut(this: &mut Self) -> &mut T
     where
         T: Clone,
     {
@@ -226,7 +239,7 @@ impl<T: Intrusive> GkArc<T> {
     }
 
     /// The value, if this is its only owner; otherwise `this` back.
-    pub(crate) fn try_unwrap(this: Self) -> Result<T, Self> {
+    pub fn try_unwrap(this: Self) -> Result<T, Self> {
         if this.count().compare_exchange(1, 0, Relaxed, Relaxed).is_err() {
             return Err(this);
         }
@@ -237,7 +250,7 @@ impl<T: Intrusive> GkArc<T> {
 
     /// Give up this share; the value, if it was the last one. Of several threads that call this on
     /// all the owners, exactly one gets the value.
-    pub(crate) fn into_inner(this: Self) -> Option<T> {
+    pub fn into_inner(this: Self) -> Option<T> {
         let mut this = std::mem::ManuallyDrop::new(this);
         // SAFETY: `this` is forgotten, so this is the only release of its share.
         unsafe { this.release() }.map(|value| *value)
@@ -327,8 +340,10 @@ impl<T: Intrusive + Hash> Hash for GkArc<T> {
 
 // A module of their own, so that every user, the tests here too, imports the macros by path.
 mod macros {
-    /// Declare a struct with named fields that [`GkArc`] can hold: it gets a `gk_refs: GkCount`
-    /// field and implements [`Intrusive`]. Type parameters are bare names (no bounds or lifetimes).
+    /// Declare a struct with named fields that [`GkArc`](crate::GkArc) can hold: it gets a
+    /// `gk_refs: GkCount` field and implements [`Intrusive`](crate::Intrusive). Type parameters are
+    /// bare names (no bounds or lifetimes).
+    #[macro_export]
     macro_rules! gk_arc_struct {
         (
             $(#[$meta:meta])*
@@ -338,27 +353,28 @@ mod macros {
         ) => {
             $(#[$meta])*
             $vis struct $name $(<$($param),+>)? {
-                pub(crate) gk_refs: $crate::blocking::gk_arc::GkCount,
+                pub(crate) gk_refs: $crate::GkCount,
                 $($(#[$field_meta])* $field_vis $field: $ty,)*
             }
 
             // SAFETY: `gk_count` returns the inline `gk_refs` field, and `GkCount` has no operation
             // that replaces it through `&self`.
-            unsafe impl $(<$($param),+>)? $crate::blocking::gk_arc::Intrusive for $name $(<$($param),+>)? {
+            unsafe impl $(<$($param),+>)? $crate::Intrusive for $name $(<$($param),+>)? {
                 #[inline]
-                fn gk_count(&self) -> &$crate::blocking::gk_arc::GkCount {
+                fn gk_count(&self) -> &$crate::GkCount {
                     &self.gk_refs
                 }
             }
         };
     }
 
-    /// Create a [`GkArc`] of a struct declared with [`gk_arc_struct!`], written as a struct literal
-    /// without the count: `gk_arc!(Node { id: 1, name })`.
+    /// Create a [`GkArc`](crate::GkArc) of a struct declared with [`gk_arc_struct!`](crate::gk_arc_struct),
+    /// written as a struct literal without the count: `gk_arc!(Node { id: 1, name })`.
+    #[macro_export]
     macro_rules! gk_arc {
         ($name:ident $(::<$($arg:ty),+>)? { $($field:ident $(: $value:expr)?),* $(,)? }) => {
-            $crate::blocking::gk_arc::GkArc::new($name $(::<$($arg),+>)? {
-                gk_refs: $crate::blocking::gk_arc::GkCount::new(),
+            $crate::GkArc::new($name $(::<$($arg),+>)? {
+                gk_refs: $crate::GkCount::new(),
                 $($field $(: $value)?,)*
             })
         };

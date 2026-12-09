@@ -3,5 +3,5 @@
 mod blocking;
 mod task;
 
-pub use blocking::{BlockingPoolBuilder, BlockingPoolStats, DefaultThreadPool};
+pub use blocking::{GkArc, GkCount, GkPoolBuilder, GkPoolStats, GkThreadPool, Intrusive};
 pub use task::{JoinError, JoinHandle};

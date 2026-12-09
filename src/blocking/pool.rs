@@ -585,7 +585,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
             }
         }
         for job in batch {
-            // `BlockingTask` catches the closure's panic; this guards the rest (and the counts).
+            // `GkTask` catches the closure's panic; this guards the rest (and the counts).
             guarded(move || job.run());
             // At shutdown, drop the batch (its rest stays queued) and drain with the others.
             if this.state().is_shutdown() {

@@ -38,21 +38,21 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
 - `src/lib.rs`: crate root. Re-exports the public API and includes `README.md` as the crate docs.
 - `src/task.rs`: `JoinHandle`, `JoinError`, and the task: one allocation shared by the queue's `RunHandle` and the
   handle, its cells handed over by an atomic state word (tokio's join-waker protocol).
-- `src/blocking/mod.rs`: `DefaultThreadPool`, `BlockingPoolBuilder`, `BlockingPoolStats`, and the queue's
-  `BlockingTask` wrapper. Public API changes start here.
+- `src/blocking/mod.rs`: `GkThreadPool`, `GkPoolBuilder`, `GkPoolStats`, and the queue's
+  `GkTask` wrapper. Public API changes start here.
 - `src/blocking/pool.rs`: workers, the wake, growth and shutdown protocol. It runs over any `JobQueue`.
 - `src/blocking/queue.rs`: the `JobQueue` trait and the ring queue (`RingQueue`): a growing ring per producer, in a
   lane table that grows in chunks.
 - `src/blocking/slots.rs`: the worker slot table and its bitmaps (slots in use, claimable sleepers), and each slot's
   `JoinHandle` cell.
 - `src/blocking/idle.rs`: the packed state word (searching, unparked, live, shutdown).
-- `src/blocking/gk_arc.rs`: `GkArc`, the intrusive `u32` reference counter, and its macros. Crate-private. The
-  pool shares `Shared` through it.
+- `src/blocking/gk_arc.rs`: `GkArc`, the intrusive `u32` reference counter, and its macros. Public since 2026-12-09
+  (re-exported from the root, see Rules item 1). The pool shares `Shared` through it.
 - `src/blocking/sync.rs`: std or loom primitives, chosen by `cfg(loom)`. Its loom `Parker` is the one mutex in the
   repository, and it is not shipped. `Backoff` (crossbeam's, or a loom stand-in that yields) paces every wait for
   another thread: use it, not a bare spin loop.
 - `src/blocking/loom_tests.rs`: loom models, compiled only with `--cfg loom`.
-- `tests/pool.rs`: integration tests of the public API only.
+- `tests/pool.rs`, `tests/gk_arc.rs`: integration tests of the public API only.
 - `benches/pool.rs`: criterion benchmarks of the public API; each case leans on one part of the synchronisation (its
   doc comment says which).
 - `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`: the license texts, and Tokio's notice (the wake protocol and ring
@@ -87,7 +87,7 @@ and it says nothing about the `SeqCst` fence handshake, which is loom's to check
 a report waits for minutes on the symbolizer and looks like a hang; resolve the addresses with `llvm-symbolizer`.
 
 ## Skills
-Skill pages live in the gatotkaca skills library at `/home/csatrio/rust-dev/gatotkaca-skills/`. They are not copied
+Skill pages live in the gatotkaca skills library at `~/rust-dev/gatotkaca-skills/`. They are not copied
 into this repository: read the page from the library when a change needs its lens. A page is guidance applied in the
 session; nothing launches it. Which page for which change (each row lists the general page and its Rust supplement,
 both read):
@@ -127,10 +127,14 @@ This file outranks every skill page.
 - `unsafe_op_in_unsafe_fn` is denied: an `unsafe fn` wraps each unsafe operation in its own `unsafe` block.
 
 ## Rules
-1. **The public API is five names**: `DefaultThreadPool`, `BlockingPoolBuilder`, `BlockingPoolStats`, `JoinHandle`,
-   `JoinError`. The crate is unreleased, so a rename or removal needs no version bump yet. After the first release it
+1. **The public API is five names, and the `GkArc` family**: `GkThreadPool`, `GkPoolBuilder`, `GkPoolStats`, `JoinHandle`,
+   `JoinError`, and `GkArc`, `GkCount`, `Intrusive` with the macros `gk_arc!` and `gk_arc_struct!`. `GkArc` and its family
+   were exported on 2026-12-09, user request: its `Arc`-like functions and the macros are public API, with docs and
+   a test in `tests/gk_arc.rs`. The crate is unreleased, so a rename or removal needs no version bump yet. After the first release it
    is breaking: a version bump and a note in the README. A new public item needs docs (`missing_docs`). Reason:
    standalone library, user decision (2026-12-09). `BlockingQueue` was removed on 2026-12-09, with the MPMC queue.
+   `DefaultThreadPool` was renamed to `GkThreadPool` on 2026-12-09, user request. `BlockingPoolBuilder` and
+   `BlockingPoolStats` were renamed to `GkPoolBuilder` and `GkPoolStats` on 2026-12-09, user request.
 2. **No async runtime dependency.** The library depends on no async runtime crate. `futures`, `loom` and
    `criterion` are dev-dependencies, for the tests, doctests, loom models and benchmarks only. Reason: the crate must
    stand alone, user decision (2026-12-09). `loom` moved from a `cfg(loom)` dependency to a dev-dependency on
@@ -154,9 +158,12 @@ This file outranks every skill page.
 5. **Miri runs with strict provenance.** Since 2026-12-09 nothing in the crate round-trips pointers through exposed
    provenance: the MPMC queue and its `adaptif-gatotkaca-utils` Treiber stack were removed. The miri command passes
    under `-Zmiri-strict-provenance`. Keep it passing: a new pointer round-trip must not rely on exposed provenance.
-6. **`crossbeam-utils` is the only utility dependency.** `crossbeam-utils = "0.8"` provides `CachePadded` for `pool.rs`
-   and `queue.rs`, and `Backoff` (through `sync.rs`) for the waits (user decision, 2026-12-09). A version change is an upgrade task (`general/upgrade/version-delta-analyst.md`), not a number
-   edit. This replaces the former `adaptif-gatotkaca-utils` rule (2026-12-09).
+6. **`crossbeam-utils` is the only utility dependency.** `crossbeam-utils = { version = "0.8", default-features = false }`
+   provides `CachePadded` for `pool.rs` and `queue.rs`, and `Backoff` (through `sync.rs`) for the waits (user decision,
+   2026-12-09). The default features are off since 2026-12-09, user request: both items are core-only, so no `std`
+   feature is enabled. Only these two items may be used from it. A version change is an upgrade task
+   (`general/upgrade/version-delta-analyst.md`), not a number edit. This replaces the former `adaptif-gatotkaca-utils`
+   rule (2026-12-09).
 7. **Commits only when the user asks, with no `Co-Authored-By` trailer.** Reason: user decision (2026-12-09). The
    skill library's default, a commit at every finished phase, is not adopted here.
 8. **No performance claim without its measurement.** A claim in the docs states its numbers and how they were

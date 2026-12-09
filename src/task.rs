@@ -83,7 +83,7 @@ impl fmt::Display for JoinError {
 
 impl std::error::Error for JoinError {}
 
-/// Awaits the output of a task spawned on a [`DefaultThreadPool`](crate::DefaultThreadPool).
+/// Awaits the output of a task spawned on a [`GkThreadPool`](crate::GkThreadPool).
 ///
 /// Dropping it detaches the task: it still runs (or is cancelled), and its output is discarded.
 /// Polling it again after it returned `Ready` panics, as for any future.

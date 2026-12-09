@@ -13,8 +13,9 @@ categories = ["concurrency"]
 keywords = ["thread-pool", "blocking", "lock-free", "spawn-blocking"]
 
 [dependencies]
-# Cache-line padding for the pool's shared state and the ring's indices.
-crossbeam-utils = "0.8"
+# Cache-line padding for the pool's shared state and the ring's indices (`CachePadded`), and the wait backoff (`Backoff`).
+# Both are core-only: no default features, so the `std` modules of crossbeam-utils are not compiled in.
+crossbeam-utils = { version = "0.8", default-features = false }
 
 [dev-dependencies]
 # Benchmarks (`benches/`): `cargo_bench_support` only; the default `rayon` feature would add threads.

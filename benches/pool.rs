@@ -22,7 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use adaptif_gatotkaca_threadpool::DefaultThreadPool;
+use adaptif_gatotkaca_threadpool::GkThreadPool;
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use futures::executor::block_on;
 
@@ -30,8 +30,8 @@ use futures::executor::block_on;
 const BURST: u64 = 1000;
 
 /// A pool of `threads` fixed workers that never time out, with `spin` and ring `capacity`.
-fn pool(threads: usize, spin: Duration, capacity: usize) -> DefaultThreadPool {
-    DefaultThreadPool::builder()
+fn pool(threads: usize, spin: Duration, capacity: usize) -> GkThreadPool {
+    GkThreadPool::builder()
         .core_threads(threads)
         .max_threads(threads)
         .keep_alive(None)
@@ -42,14 +42,14 @@ fn pool(threads: usize, spin: Duration, capacity: usize) -> DefaultThreadPool {
 }
 
 /// Spawn `n` trivial tasks from `pool`, then await them all.
-fn burst(pool: &DefaultThreadPool, n: u64) -> u64 {
+fn burst(pool: &GkThreadPool, n: u64) -> u64 {
     let handles: Vec<_> = (0..n).map(|i| pool.spawn(move || black_box(i))).collect();
     handles.into_iter().map(|h| block_on(h).unwrap()).sum()
 }
 
 /// `threads` producer threads, each with its own clone of `pool`, run `iters` bursts of `n`
 /// tasks; returns the wall time from their common start to the last one's end.
-fn bursts_on_threads(pool: &DefaultThreadPool, threads: usize, iters: u64, n: u64) -> Duration {
+fn bursts_on_threads(pool: &GkThreadPool, threads: usize, iters: u64, n: u64) -> Duration {
     let start = Barrier::new(threads + 1);
     std::thread::scope(|s| {
         let producers: Vec<_> = (0..threads)

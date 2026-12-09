@@ -1,6 +1,6 @@
-//! The blocking pool: [`DefaultThreadPool`], its [`BlockingPoolBuilder`], and the queue it runs on.
+//! The blocking pool: [`GkThreadPool`], its [`GkPoolBuilder`], and the queue it runs on.
 //!
-//! [`DefaultThreadPool::spawn`] queues a closure for a worker thread and returns a
+//! [`GkThreadPool::spawn`] queues a closure for a worker thread and returns a
 //! [`JoinHandle`], a future for its output. Each clone of a pool is a producer with its own lane
 //! in the queue, so several threads can spawn without sharing a write path.
 
@@ -8,7 +8,7 @@ use std::{fmt, io, sync::Arc, time::Duration};
 
 use crate::task::{JoinHandle, RunHandle, new_task};
 
-pub(crate) mod gk_arc;
+mod gk_arc;
 mod idle;
 #[cfg(all(test, loom))]
 mod loom_tests;
@@ -17,22 +17,23 @@ mod queue;
 mod slots;
 pub(crate) mod sync;
 
+pub use self::gk_arc::{GkArc, GkCount, Intrusive};
 use self::{
     pool::{Config, Job, PoolHandle, Shared},
     queue::{MAX_RING, MIN_RING, RingQueue},
 };
 
-/// A worker thread's start or stop hook (see [`BlockingPoolBuilder::on_thread_start`]).
+/// A worker thread's start or stop hook (see [`GkPoolBuilder::on_thread_start`]).
 pub(crate) type Hook = Arc<dyn Fn() + Send + Sync>;
 
 /// One closure on its way to a worker. Dropping it unrun cancels its [`JoinHandle`].
-pub(crate) struct BlockingTask {
+pub(crate) struct GkTask {
     task: Option<RunHandle>,
-    /// From [`DefaultThreadPool::spawn_mandatory`]: run even when still queued at shutdown.
+    /// From [`GkThreadPool::spawn_mandatory`]: run even when still queued at shutdown.
     mandatory: bool,
 }
 
-impl BlockingTask {
+impl GkTask {
     /// Run the closure.
     #[inline]
     pub(crate) fn run(mut self) {
@@ -41,14 +42,14 @@ impl BlockingTask {
         }
     }
 
-    /// Whether the task came from [`DefaultThreadPool::spawn_mandatory`].
+    /// Whether the task came from [`GkThreadPool::spawn_mandatory`].
     #[inline]
     pub(crate) fn is_mandatory(&self) -> bool {
         self.mandatory
     }
 }
 
-impl Drop for BlockingTask {
+impl Drop for GkTask {
     fn drop(&mut self) {
         // Dropped unrun (by the pool, at shutdown): the handle resolves as cancelled.
         if let Some(task) = self.task.take() {
@@ -57,21 +58,21 @@ impl Drop for BlockingTask {
     }
 }
 
-impl fmt::Debug for BlockingTask {
+impl fmt::Debug for GkTask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BlockingTask").field("mandatory", &self.is_mandatory()).finish_non_exhaustive()
+        f.debug_struct("GkTask").field("mandatory", &self.is_mandatory()).finish_non_exhaustive()
     }
 }
 
-impl Job for BlockingTask {
+impl Job for GkTask {
     #[inline]
     fn run(self) {
-        BlockingTask::run(self);
+        GkTask::run(self);
     }
 
     #[inline]
     fn is_mandatory(&self) -> bool {
-        BlockingTask::is_mandatory(self)
+        GkTask::is_mandatory(self)
     }
 }
 
@@ -93,11 +94,11 @@ impl Job for BlockingTask {
 ///   [`spawn_mandatory`](Self::spawn_mandatory) tasks run, the other queued tasks are cancelled
 ///   (their handles resolve to a cancelled [`JoinError`](crate::JoinError)), and so are tasks
 ///   spawned afterwards.
-pub struct DefaultThreadPool {
-    handle: PoolHandle<BlockingTask, RingQueue<BlockingTask>>,
+pub struct GkThreadPool {
+    handle: PoolHandle<GkTask, RingQueue<GkTask>>,
 }
 
-impl DefaultThreadPool {
+impl GkThreadPool {
     /// A fixed pool of `num_threads` threads (at least 1), started now. Use
     /// [`builder`](Self::builder) for a pool that grows and shrinks.
     ///
@@ -108,8 +109,8 @@ impl DefaultThreadPool {
     }
 
     /// Configure a pool.
-    pub fn builder() -> BlockingPoolBuilder {
-        BlockingPoolBuilder::default()
+    pub fn builder() -> GkPoolBuilder {
+        GkPoolBuilder::default()
     }
 
     /// Queue `func` for a worker thread. Awaiting the returned handle yields `func`'s output, or a
@@ -143,14 +144,14 @@ impl DefaultThreadPool {
         R: Send + 'static,
     {
         let (task, handle) = new_task(func);
-        self.handle.schedule(BlockingTask { task: Some(task), mandatory });
+        self.handle.schedule(GkTask { task: Some(task), mandatory });
         handle
     }
 
     /// Counts of threads and queued tasks.
-    pub fn stats(&self) -> BlockingPoolStats {
+    pub fn stats(&self) -> GkPoolStats {
         let (state, queued) = self.handle.shared().snapshot();
-        BlockingPoolStats { threads: state.live(), idle_threads: state.sleeping(), searching_threads: state.searching(), queued }
+        GkPoolStats { threads: state.live(), idle_threads: state.sleeping(), searching_threads: state.searching(), queued }
     }
 
     /// Shut the pool down (for every clone) and wait up to `timeout` for its threads to exit.
@@ -165,24 +166,24 @@ impl DefaultThreadPool {
     }
 }
 
-impl Clone for DefaultThreadPool {
+impl Clone for GkThreadPool {
     /// Another handle to the same pool, with its own queue lane.
     fn clone(&self) -> Self {
         Self { handle: self.handle.clone() }
     }
 }
 
-impl fmt::Debug for DefaultThreadPool {
+impl fmt::Debug for GkThreadPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DefaultThreadPool").field("stats", &self.stats()).finish()
+        f.debug_struct("GkThreadPool").field("stats", &self.stats()).finish()
     }
 }
 
-/// Counts of a [`DefaultThreadPool`], read without locks (each field is exact, together they are
+/// Counts of a [`GkThreadPool`], read without locks (each field is exact, together they are
 /// a snapshot of a moving pool).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct BlockingPoolStats {
+pub struct GkPoolStats {
     /// Worker threads alive.
     pub threads: usize,
     /// Workers parked, waiting for a task.
@@ -193,9 +194,9 @@ pub struct BlockingPoolStats {
     pub queued: usize,
 }
 
-/// Configuration of a [`DefaultThreadPool`].
+/// Configuration of a [`GkThreadPool`].
 #[derive(Clone)]
-pub struct BlockingPoolBuilder {
+pub struct GkPoolBuilder {
     core_threads: usize,
     max_threads: usize,
     keep_alive: Option<Duration>,
@@ -207,9 +208,9 @@ pub struct BlockingPoolBuilder {
     on_thread_stop: Option<Hook>,
 }
 
-impl fmt::Debug for BlockingPoolBuilder {
+impl fmt::Debug for GkPoolBuilder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BlockingPoolBuilder")
+        f.debug_struct("GkPoolBuilder")
             .field("core_threads", &self.core_threads)
             .field("max_threads", &self.max_threads)
             .field("keep_alive", &self.keep_alive)
@@ -221,7 +222,7 @@ impl fmt::Debug for BlockingPoolBuilder {
     }
 }
 
-impl Default for BlockingPoolBuilder {
+impl Default for GkPoolBuilder {
     fn default() -> Self {
         Self {
             core_threads: 1,
@@ -237,7 +238,7 @@ impl Default for BlockingPoolBuilder {
     }
 }
 
-impl BlockingPoolBuilder {
+impl GkPoolBuilder {
     /// Threads started at once and kept when idle (default 1; at least 1).
     #[must_use]
     pub fn core_threads(mut self, n: usize) -> Self {
@@ -321,7 +322,7 @@ impl BlockingPoolBuilder {
     ///
     /// # Errors
     /// If a thread cannot be started, or the thread name contains a NUL byte.
-    pub fn build(self) -> io::Result<DefaultThreadPool> {
+    pub fn build(self) -> io::Result<GkThreadPool> {
         let max_threads = self.max_threads.clamp(1, idle::MAX_THREADS);
         let config = Config {
             core_threads: self.core_threads.clamp(1, max_threads),
@@ -337,7 +338,7 @@ impl BlockingPoolBuilder {
         };
         let capacity = self.queue_capacity.clamp(MIN_RING, MAX_RING).next_power_of_two();
         let handle = Shared::start(RingQueue::new(capacity), config)?;
-        Ok(DefaultThreadPool { handle })
+        Ok(GkThreadPool { handle })
     }
 }
 
@@ -345,19 +346,19 @@ impl BlockingPoolBuilder {
 mod tests {
     use std::time::Duration;
 
-    use super::{BlockingTask, DefaultThreadPool};
+    use super::{GkTask, GkThreadPool};
     use crate::task::new_task;
 
     #[test]
     fn spawn_returns_the_output() {
-        let pool = DefaultThreadPool::new(2);
+        let pool = GkThreadPool::new(2);
         assert_eq!(futures::executor::block_on(pool.spawn(|| 2 + 2)).unwrap(), 4);
     }
 
     /// A panic does not take its worker: the next task still runs.
     #[test]
     fn panic_is_a_join_error_and_the_pool_survives() {
-        let pool = DefaultThreadPool::new(1);
+        let pool = GkThreadPool::new(1);
         let err = futures::executor::block_on(pool.spawn(|| -> u32 { panic!("boom") })).unwrap_err();
         assert!(err.is_panic());
         assert_eq!(futures::executor::block_on(pool.spawn(|| 5)).unwrap(), 5);
@@ -367,7 +368,7 @@ mod tests {
     #[test]
     fn dropped_task_is_cancelled() {
         let (task, handle) = new_task(|| 1);
-        drop(BlockingTask { task: Some(task), mandatory: false });
+        drop(GkTask { task: Some(task), mandatory: false });
         assert!(futures::executor::block_on(handle).unwrap_err().is_cancelled());
     }
 
@@ -378,7 +379,7 @@ mod tests {
     fn refused_thread_start_is_retried_by_the_next_spawn() {
         use std::sync::mpsc;
 
-        let pool = DefaultThreadPool::builder().core_threads(1).max_threads(2).keep_alive(None).build().unwrap();
+        let pool = GkThreadPool::builder().core_threads(1).max_threads(2).keep_alive(None).build().unwrap();
         pool.handle.shared().refuse_thread_starts(1);
         let (release, gate) = mpsc::channel::<()>();
         let (started_tx, started_rx) = mpsc::channel::<()>();
@@ -408,8 +409,7 @@ mod tests {
     fn elastic_pool_stress() {
         let (rounds, bursts, tasks) = if cfg!(miri) { (2, 3, 5u64) } else { (40, 40, 20u64) };
         for round in 0..rounds {
-            let pool =
-                DefaultThreadPool::builder().core_threads(1).max_threads(4).keep_alive(Some(Duration::from_millis(1))).build().unwrap();
+            let pool = GkThreadPool::builder().core_threads(1).max_threads(4).keep_alive(Some(Duration::from_millis(1))).build().unwrap();
             let producers: Vec<_> = (0..3)
                 .map(|_| {
                     let pool = pool.clone();
@@ -446,7 +446,7 @@ mod tests {
 
     #[test]
     fn every_task_runs() {
-        let pool = DefaultThreadPool::builder().core_threads(2).max_threads(4).build().unwrap();
+        let pool = GkThreadPool::builder().core_threads(2).max_threads(4).build().unwrap();
         let handles: Vec<_> = (0..1_000u32).map(|i| pool.spawn(move || i * 2)).collect();
         let sum: u32 = handles.into_iter().map(|h| futures::executor::block_on(h).unwrap()).sum();
         assert_eq!(sum, (0..1_000u32).map(|i| i * 2).sum::<u32>());
@@ -454,7 +454,7 @@ mod tests {
 
     #[test]
     fn spawned_tasks_overlap() {
-        let pool = DefaultThreadPool::new(6);
+        let pool = GkThreadPool::new(6);
         let begin = std::time::Instant::now();
         let handles: Vec<_> = (0..6).map(|_| pool.spawn(|| std::thread::sleep(Duration::from_millis(200)))).collect();
         for h in handles {

@@ -9,9 +9,9 @@ Developed and maintained by **[PT Adaptif Sinergi Dinamis](https://adaptif.co.id
 
 **A blocking thread pool for synchronous work, with no async runtime required.**
 
-`DefaultThreadPool` runs closures on worker threads. Each `spawn` returns a `JoinHandle`: a future for
+`GkThreadPool` runs closures on worker threads. Each `spawn` returns a `JoinHandle`: a future for
 the closure's output that any executor can await. The pool uses only `std` threads and atomics, plus
-`crossbeam-utils` for cache-line padding.
+`crossbeam-utils` for cache-line padding and backoff.
 
 Each pool handle queues its tasks in its own ring. No mutex is taken on any path: spawning, running,
 waking, parking, growing and shutting down use atomics only.
@@ -19,9 +19,9 @@ waking, parking, growing and shutting down use atomics only.
 ## Quick start
 
 ```rust
-use adaptif_gatotkaca_threadpool::DefaultThreadPool;
+use adaptif_gatotkaca_threadpool::GkThreadPool;
 
-let pool = DefaultThreadPool::new(4);
+let pool = GkThreadPool::new(4);
 let handle = pool.spawn(|| {
     // Blocking work: a file sync, a DNS lookup, a long computation.
     (1..=10u64).product::<u64>()
@@ -34,15 +34,15 @@ assert_eq!(result, 3_628_800);
 
 ## Building a pool
 
-`DefaultThreadPool::new(n)` gives a fixed pool of `n` threads. `DefaultThreadPool::builder()` gives
+`GkThreadPool::new(n)` gives a fixed pool of `n` threads. `GkThreadPool::builder()` gives
 a pool that grows and shrinks:
 
 ```rust
 use std::time::Duration;
 
-use adaptif_gatotkaca_threadpool::DefaultThreadPool;
+use adaptif_gatotkaca_threadpool::GkThreadPool;
 
-let pool = DefaultThreadPool::builder()
+let pool = GkThreadPool::builder()
     .core_threads(2)
     .max_threads(16)
     .keep_alive(Some(Duration::from_secs(5)))
@@ -75,7 +75,7 @@ until the pool is dropped. Every handle gets its own ring, however many there ar
 
 - `spawn(f)` queues `f` and returns a `JoinHandle<R>`. `spawn_mandatory(f)` does the same, but the
   task still runs if the pool shuts down while it is queued.
-- Each clone of a `DefaultThreadPool` is a separate producer with its own queue lane. Clone the pool
+- Each clone of a `GkThreadPool` is a separate producer with its own queue lane. Clone the pool
   once per thread that spawns often. A pool is `Send` but not `Sync`.
 - Shutdown starts when the last clone is dropped, or when `shutdown_timeout` is called. Running
   tasks finish. Queued mandatory tasks run. Other queued tasks are cancelled, and so are tasks
@@ -85,9 +85,9 @@ until the pool is dropped. Every handle gets its own ring, however many there ar
 ```rust
 use std::time::Duration;
 
-use adaptif_gatotkaca_threadpool::DefaultThreadPool;
+use adaptif_gatotkaca_threadpool::GkThreadPool;
 
-let pool = DefaultThreadPool::new(2);
+let pool = GkThreadPool::new(2);
 let spawner = pool.clone();
 std::thread::spawn(move || {
     let _ = spawner.spawn(|| println!("from another thread"));
@@ -107,6 +107,30 @@ assert!(pool.shutdown_timeout(Duration::from_secs(5)));
 - `JoinError::is_cancelled()` when the task never ran, because the pool shut down first.
 
 Dropping a `JoinHandle` detaches it: the task still runs, and its output is discarded.
+
+## Shared values: `GkArc`
+
+`GkArc<T>` is an `Arc` that keeps its `u32` owner count inside the value, so a handle is one pointer and
+the allocation holds the count. It has no weak pointers. Declare the struct with `gk_arc_struct!`, which adds the
+count and implements `Intrusive`, and create a handle with `gk_arc!`:
+
+```rust
+use adaptif_gatotkaca_threadpool::{GkArc, gk_arc, gk_arc_struct};
+
+gk_arc_struct! {
+    struct Config { name: String }
+}
+
+let shared = gk_arc!(Config { name: "pool".to_string() });
+let other = shared.clone();
+assert_eq!(GkArc::strong_count(&other), 2);
+assert_eq!(other.name, "pool");
+```
+
+- Declare the struct in the crate that calls `gk_arc!`: the count field is `pub(crate)`.
+- `Intrusive` can also be implemented by hand, as an `unsafe` impl that follows its `# Safety` section.
+- Dropping the last handle drops the value. `GkArc::try_unwrap`, `into_inner`, `get_mut` and `make_mut` work as
+  they do for `Arc`.
 
 ## Feature flags
 
