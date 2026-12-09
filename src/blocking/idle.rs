@@ -63,6 +63,14 @@ impl State {
     pub(crate) fn should_wake(self) -> bool {
         !self.is_shutdown() && self.searching() == 0 && self.unparked() < self.live()
     }
+
+    /// No worker would take a job pushed now: nobody searches, nobody sleeps. Below
+    /// `max_threads` the pool always keeps a spare worker, so this means a thread start failed
+    /// (the `pool` module docs, "Growth").
+    #[inline]
+    pub(crate) fn lacks_spare(self) -> bool {
+        !self.is_shutdown() && self.searching() == 0 && self.unparked() >= self.live()
+    }
 }
 
 impl std::fmt::Debug for State {
@@ -89,6 +97,12 @@ mod tests {
         assert!(s.should_wake());
         assert!(!State(s.0 | SHUTDOWN).should_wake());
         assert!((MAX_THREADS as u64) < FIELD);
+        // Every worker runs a job: no spare. A searcher or a sleeper is one.
+        let busy = State(2 * LIVE_ONE + 2 * UNPARK_ONE);
+        assert!(busy.lacks_spare());
+        assert!(!State(busy.0 + SEARCH_ONE).lacks_spare());
+        assert!(!State(busy.0 + LIVE_ONE).lacks_spare());
+        assert!(!State(busy.0 | SHUTDOWN).lacks_spare());
         // A wake counted twice for a moment at shutdown: no sleeper, and no overflow.
         let s = State(2 * LIVE_ONE + 3 * UNPARK_ONE + SHUTDOWN);
         assert_eq!(s.sleeping(), 0);

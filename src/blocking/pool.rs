@@ -24,7 +24,8 @@
 //!   2026-12-09; the `parking_non_searcher_sees_the_job_left_behind` model).
 //!
 //! Sleepers, without a lock. Each worker owns a slot of a fixed table of `max_threads` (claimed
-//! in the `used` bitmap, so `max_threads` also caps the threads); a parked worker that can be
+//! in the `used` bitmap, so `max_threads` also caps the workers; a thread that left its slot may
+//! still run its stop hook); a parked worker that can be
 //! woken has its bit set in the `sleeping` bitmap. Invariant: set sleeping bits >= workers counted
 //! as sleeping (`live - unparked`) + wakes counted but not yet delivered. So:
 //! - A parking worker sets its bit, then leaves the unparked count (`SeqCst` read-modify-writes).
@@ -39,22 +40,37 @@
 //! - A worker idle for `keep_alive` leaves the live count with a CAS (only above `core_threads`
 //!   and with another sleeper counted), then clears its own bit. If a waker cleared it first, the
 //!   worker was woken after all: it takes its live count back and waits for the notification.
-//!   (`max_threads` is not exceeded meanwhile: the `used` bitmap caps the threads.)
+//!   (`live` may pass `max_threads` by that count if a worker was reserved meanwhile; that one
+//!   finds no slot, sees it, and gives up: the `used` bitmap caps the workers.)
 //!
-//! Threads, without a lock: each slot keeps the `JoinHandle` of its last occupant, guarded by a
-//! state word (empty, busy, ready). The spawner owns it (busy) from before the thread starts until
-//! the handle is stored; `shutdown` joins every ready handle once `live` is 0, waiting out a busy
-//! one. (The new worker's live count keeps `live > 0` until that thread leaves, so `shutdown`
+//! Threads, without a lock: each slot keeps the `JoinHandle`s of its occupants, guarded by a
+//! state word (empty, busy, ready). The spawner owns the cell (busy) from before the thread starts
+//! until the handle is stored; `shutdown` joins every handle once `live` is 0, waiting out a busy
+//! cell. (The new worker's live count keeps `live > 0` until that thread leaves, so `shutdown`
 //! never finds the cell empty while the thread runs.)
-//! A worker that exits on keep-alive leaves its handle to be joined by `shutdown` or dropped by
-//! the slot's next spawner. The thread waiting in `shutdown` is registered in an `AtomicPtr`; a
+//! A worker frees its slot when it has left the counts, before its stop hook runs: so the handle
+//! of one that exits on keep-alive stays in the cell, to be joined by `shutdown`, until the
+//! slot's next spawner finds that thread finished and drops it. The thread waiting in `shutdown` is registered in an `AtomicPtr`; a
 //! second caller polls. The last worker to leave takes the registration, so the waiter registers
 //! again whenever it finds a worker live after all (see "Shutdown", the keep-alive leaver).
 //!
-//! Growth (no thread is ever started on a producer's thread): a searcher that finds a job while no
-//! worker sleeps starts one more (counted as searching until it parks or finds work). So while the
-//! pool is below `max_threads`, a producer always finds a sleeper or a searcher. Shrinking: a worker
-//! that slept `keep_alive` exits if the pool is above `core_threads` and another worker sleeps.
+//! Growth: a searcher that finds a job while no worker sleeps starts one more. It counts the new
+//! worker (live, unparked, searching) in the read-modify-write that takes itself out of the
+//! searching count, then claims a slot and starts the thread. So while the pool is below
+//! `max_threads`, a producer always finds a sleeper or a searcher, and threads are started by
+//! workers, not on a producer's thread. Two things can be in the way (since 2026-12-09):
+//! - Every slot is taken, by a worker that left the live count on keep-alive and has not freed
+//!   its slot yet. That takes a few instructions (the slot is freed before the stop hook), so
+//!   the starting worker waits for it.
+//! - The system refuses the thread. The counts are given back, the error is not reported, and
+//!   the pool lacks its spare worker: the state shows it (nobody searches, nobody sleeps, below
+//!   `max_threads`: `State::lacks_spare`). Whoever sees that next tries again: a producer after
+//!   its push (the one case where a thread is started on a producer's thread), or a worker that
+//!   takes a job. Until one succeeds, queued jobs wait for a running one to end.
+//!
+//! Shrinking: a worker
+//! that slept `keep_alive` exits if the pool is above `core_threads` and another worker sleeps. One
+//! that may not exit asks again after another `keep_alive` (at least `KEEP_ALIVE_RETRY_MIN`).
 //!
 //! Shutdown: the shutdown bit lives in the state word, so the producer's load after a push also
 //! tells it the pool is shutting down. `begin_shutdown` sets it, then clears every sleeping bit
@@ -95,7 +111,7 @@ use super::{
     idle::{LIVE_ONE, SEARCH_ONE, SHUTDOWN, State, UNPARK_ONE},
     queue::{JobQueue, Pop},
     slots::{Bitmap, Slot},
-    sync::{AtomicPtr, AtomicU64, AtomicUsize, Parker, Unparker, fence, spin_hint, thread},
+    sync::{AtomicPtr, AtomicU64, AtomicUsize, Backoff, Parker, Unparker, fence, thread},
 };
 
 /// A unit of work the pool runs. Dropping it without running it cancels it.
@@ -117,6 +133,9 @@ pub(crate) struct Config {
     /// Run on each worker thread when it starts, and when it exits.
     pub(crate) on_start: Option<super::Hook>,
     pub(crate) on_stop: Option<super::Hook>,
+    /// For the tests: how many of the next thread starts fail, as if the system refused them.
+    #[cfg(all(test, not(loom)))]
+    pub(crate) refused_starts: std::sync::atomic::AtomicUsize,
 }
 
 gk_arc_struct! {
@@ -139,6 +158,10 @@ gk_arc_struct! {
         _job: PhantomData<fn(J)>,
     }
 }
+
+/// The least time between two attempts of an idle worker to leave on keep-alive. A worker that
+/// may not leave asks again after `keep_alive`; with a zero (or tiny) one that would be a busy loop.
+const KEEP_ALIVE_RETRY_MIN: Duration = Duration::from_millis(10);
 
 enum Parked {
     Woken,
@@ -171,17 +194,32 @@ thread_local! {
     static IN_WORKER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Run a thread hook. A panic in it must not take the worker: the pool counts the worker, and
-/// producers rely on it to take their jobs. The panic hook has already reported it.
+/// Run `f`, and keep its panic from the worker: the pool counts the worker, and producers rely
+/// on it to take their jobs. The panic hook has already reported it.
+fn guarded(f: impl FnOnce()) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
+        // The payload's own `Drop` may panic as well. What that second panic carries is not
+        // dropped at all: a leak ends the chain.
+        if let Err(second) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+            std::mem::forget(second);
+        }
+    }
+}
+
+/// Run a thread hook. A panic in it does not take the worker.
 fn run_hook(hook: &Option<super::Hook>) {
     if let Some(f) = hook {
-        let _ = catch_unwind(AssertUnwindSafe(|| f()));
+        guarded(|| f());
     }
 }
 
 impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
     /// Start a pool with `core_threads` workers (at least one).
     pub(crate) fn start(queue: Q, config: Config) -> io::Result<PoolHandle<J, Q>> {
+        // `thread::Builder::spawn` panics on such a name; a worker starting another one must not.
+        if config.thread_name.contains('\0') {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the thread name contains a NUL byte"));
+        }
         let core = config.core_threads.max(1);
         let shared = gk_arc!(Shared {
             state: CachePadded::new(AtomicU64::new(0)),
@@ -196,7 +234,9 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
             _job: PhantomData,
         });
         for _ in 0..core {
-            if let Err(e) = Self::spawn_worker(&shared) {
+            if shared.reserve_worker(|_| true)
+                && let Err(e) = Self::start_reserved(&shared)
+            {
                 shared.begin_shutdown();
                 return Err(e);
             }
@@ -223,17 +263,20 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
     /// After a push to `lane`: wake a worker if needed, or, once every worker has left a shut-down
     /// pool, cancel the lane (see the module docs, "Shutdown").
     #[inline]
-    fn after_push(&self, lane: &Q::Lane) {
-        let state = self.state_after_publish();
+    fn after_push(this: &GkArc<Self>, lane: &Q::Lane) {
+        let state = this.state_after_publish();
         if state.is_shutdown() {
             // While a worker is live, the last one to leave cancels the job (and the workers'
             // drain still runs the mandatory jobs this lane queued before the shutdown).
             if state.live() == 0 {
                 // Safety: called by the lane's producer, from `PoolHandle::schedule`.
-                unsafe { self.queue.drain_lane(lane, drop_job) };
+                unsafe { this.queue.drain_lane(lane, drop_job) };
             }
         } else if state.should_wake() {
-            self.wake_sleeper();
+            this.wake_sleeper();
+        } else if state.lacks_spare() && state.live() < this.config.max_threads {
+            // Only after a thread start failed (module docs, "Growth"): nobody would take the job.
+            Self::start_spare(this);
         }
     }
 
@@ -259,6 +302,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
         }
         // A sleeping bit is there for this wake (module docs, "Sleepers"); a pass may miss one
         // that moves, so look until found. At shutdown the sweep takes (and counts) them all.
+        let backoff = Backoff::new();
         loop {
             if let Some(i) = self.sleeping.take_lowest() {
                 self.notify_slot(i);
@@ -268,7 +312,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
                 self.state.fetch_sub(UNPARK_ONE + SEARCH_ONE, SeqCst);
                 return;
             }
-            spin_hint();
+            backoff.snooze();
         }
     }
 
@@ -299,45 +343,100 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
 
     // ===== threads =====
 
-    /// Start one more worker, unless at `max_threads` or shutting down (`Ok(false)`).
-    fn spawn_worker(this: &GkArc<Self>) -> io::Result<bool> {
-        // A slot first: it caps the threads at `max_threads`, even while a worker leaving on
-        // keep-alive has already left the live count.
-        let Some(i) = this.used.claim_clear() else {
-            return Ok(false);
+    /// Count one more worker as live, unparked and searching (producers rely on it from now on to
+    /// find their jobs), if `wanted` of the state, and unless at `max_threads` or shutting down.
+    /// The caller then starts its thread with [`start_reserved`](Self::start_reserved).
+    fn reserve_worker(&self, wanted: impl Fn(State) -> bool) -> bool {
+        let mut cur = self.state.load(SeqCst);
+        loop {
+            let s = State(cur);
+            if s.is_shutdown() || s.live() >= self.config.max_threads || !wanted(s) {
+                return false;
+            }
+            match self.state.compare_exchange_weak(cur, cur + LIVE_ONE + UNPARK_ONE + SEARCH_ONE, SeqCst, SeqCst) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Start the spare worker the pool lacks since a thread start failed (module docs, "Growth").
+    /// Called by a producer after its push, and by a worker that takes a job.
+    #[cold]
+    fn start_spare(this: &GkArc<Self>) {
+        if this.reserve_worker(State::lacks_spare) {
+            // Refused again: the next push or the next job taken tries once more.
+            let _ = Self::start_reserved(this);
+        }
+    }
+
+    /// Give back the counts of a worker whose thread did not start.
+    fn unreserve(&self) {
+        let prev = State(self.state.fetch_sub(LIVE_ONE + UNPARK_ONE + SEARCH_ONE, SeqCst));
+        // It counted as a searcher: if it was the last, a job may wait for nobody.
+        if prev.searching() == 1 && self.has_work_after_fence() {
+            self.notify_one();
+        }
+        // A shutdown may have begun since the count was taken: it may be the last to leave.
+        self.left(prev);
+    }
+
+    /// Start the thread of a worker already counted ([`reserve_worker`](Self::reserve_worker)).
+    /// `Ok(false)`: given up for a shutdown. On every failure the counts are given back.
+    fn start_reserved(this: &GkArc<Self>) -> io::Result<bool> {
+        // A slot. We hold a live count, and `live <= max_threads`, so when every slot is taken one
+        // belongs to a worker that left the live count on keep-alive and is about to free it (a
+        // few instructions: wait), or that was claimed meanwhile and took its count back (then
+        // `live > max_threads`, and it is our worker that goes).
+        let backoff = Backoff::new();
+        let i = loop {
+            if let Some(i) = this.used.claim_clear() {
+                break i;
+            }
+            let s = this.state();
+            if s.is_shutdown() || s.live() > this.config.max_threads {
+                this.unreserve();
+                return Ok(false);
+            }
+            backoff.snooze();
         };
         let slot = &this.slots[i];
         // Own the handle cell before the thread starts. `shutdown` joins once `live` reaches 0,
-        // which our count below prevents until the new thread leaves, after it started: so
-        // `shutdown` finds the cell busy or ready, never empty (module docs, "Threads"). Taking it
-        // before the count also lets us give up early if a shutdown is joining it.
+        // which our count prevents until the new thread leaves, after it started: so `shutdown`
+        // finds the cell busy or ready, never empty (module docs, "Threads").
         if !slot.begin_store() {
             this.used.clear(i);
+            this.unreserve();
             return Ok(false);
-        }
-        // Count it first, as live, unparked and searching: producers rely on it to find the job.
-        let mut cur = this.state.load(Relaxed);
-        loop {
-            let s = State(cur);
-            if s.is_shutdown() || s.live() >= this.config.max_threads {
-                // SAFETY: after our `begin_store`.
-                unsafe { slot.end_store(None) };
-                this.used.clear(i);
-                return Ok(false);
-            }
-            let next = cur + LIVE_ONE + UNPARK_ONE + SEARCH_ONE;
-            match this.state.compare_exchange_weak(cur, next, SeqCst, Relaxed) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
         }
         let id = this.next_name.fetch_add(1, Relaxed);
         let mut builder = thread::Builder::new().name(format!("{}-{}", this.config.thread_name, id));
         if let Some(size) = this.config.stack_size {
             builder = builder.stack_size(size);
         }
+        #[cfg(all(test, not(loom)))]
+        let refused = {
+            let left = &this.config.refused_starts;
+            let mut n = left.load(SeqCst);
+            loop {
+                if n == 0 {
+                    break false;
+                }
+                match left.compare_exchange(n, n - 1, SeqCst, SeqCst) {
+                    Ok(_) => break true,
+                    Err(actual) => n = actual,
+                }
+            }
+        };
+        #[cfg(not(all(test, not(loom))))]
+        let refused = false;
         let shared = this.clone();
-        match builder.spawn(move || Self::run_worker(shared, i, id)) {
+        let started = if refused {
+            Err(io::Error::other("thread start refused by the test"))
+        } else {
+            builder.spawn(move || Self::run_worker(shared, i, id))
+        };
+        match started {
             Ok(handle) => {
                 // SAFETY: after our `begin_store`.
                 unsafe { slot.end_store(Some(handle)) };
@@ -346,29 +445,31 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
             Err(e) => {
                 // SAFETY: after our `begin_store`.
                 unsafe { slot.end_store(None) };
-                let prev = State(this.state.fetch_sub(LIVE_ONE + UNPARK_ONE + SEARCH_ONE, SeqCst));
-                // We counted as a searcher: if we were the last, a job may wait for nobody.
-                if prev.searching() == 1 && this.has_work_after_fence() {
-                    this.notify_one();
-                }
-                // A shutdown may have begun since the count was taken: we may be the last to leave.
-                this.left(prev);
                 this.used.clear(i);
+                this.unreserve();
                 Err(e)
             }
         }
+    }
+
+    /// For the tests: the next `n` thread starts fail.
+    #[cfg(all(test, not(loom)))]
+    pub(crate) fn refuse_thread_starts(&self, n: usize) {
+        self.config.refused_starts.store(n, SeqCst);
     }
 
     fn run_worker(this: GkArc<Self>, slot: usize, id: usize) {
         #[cfg(not(loom))]
         IN_WORKER.with(|w| w.set(std::ptr::from_ref::<Self>(&this).addr()));
         run_hook(&this.config.on_start);
-        // On every way out, a panic included: `on_stop`, then the slot is free (its last use).
+        // On every way out, a panic included: the slot is free (its last use), then `on_stop`.
+        // The slot first: a worker being started may wait for it (`start_reserved`), and must not
+        // wait for a hook. `shutdown` still joins this thread: its handle stays in the slot.
         struct Leave<'a, J: Job, Q: JobQueue<J>>(&'a Shared<J, Q>, usize);
         impl<J: Job, Q: JobQueue<J>> Drop for Leave<'_, J, Q> {
             fn drop(&mut self) {
-                run_hook(&self.0.config.on_stop);
                 self.0.used.clear(self.1);
+                run_hook(&self.0.config.on_stop);
             }
         }
         let shared = this.clone();
@@ -414,11 +515,13 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
 
     /// Work from any lane, or `None` when there is none.
     fn next_batch(&self, w: &mut Worker) -> Option<Q::Batch<'_>> {
+        let backoff = Backoff::new();
         loop {
             match self.queue.pop(w.next_start()) {
                 Pop::Taken(batch) => return Some(batch),
                 Pop::Empty => return None,
-                Pop::Busy => spin_hint(),
+                // A steal's claim or a ring's growth is in flight: wait for that thread.
+                Pop::Busy => backoff.snooze(),
             }
         }
     }
@@ -426,8 +529,10 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
     fn spin_for_batch(&self, w: &mut Worker) -> Option<Q::Batch<'_>> {
         // A spin too long for an `Instant` lasts until work or the shutdown comes.
         let deadline = Instant::now().checked_add(self.config.spin);
+        // Backs off between looks, then yields the thread between them, until the deadline.
+        let backoff = Backoff::new();
         loop {
-            spin_hint();
+            backoff.snooze();
             if let Some(batch) = self.next_batch(w) {
                 return Some(batch);
             }
@@ -450,21 +555,38 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
     fn run_batch(this: &GkArc<Self>, batch: Q::Batch<'_>, w: &mut Worker) {
         if w.searching {
             w.searching = false;
-            let prev = State(this.state.fetch_sub(SEARCH_ONE, SeqCst));
-            let now = State(prev.0 - SEARCH_ONE);
-            // Nobody sleeps: start a worker, so the next job has someone to wake.
-            if now.sleeping() == 0 && now.live() < this.config.max_threads {
-                let _ = Self::spawn_worker(this);
-            }
-            // The last searcher found work; producers that pushed while it searched did not wake
-            // anyone, so hand over to the next worker if work is left in a lane.
-            if prev.searching() == 1 && this.has_work_after_fence() {
+            // Leave the searching count. If nobody sleeps, a new worker takes it over in the same
+            // read-modify-write (it is counted as live, unparked and searching): the next job has
+            // someone to find it, and no producer sees the pool without a spare worker in between.
+            let mut cur = this.state.load(SeqCst);
+            let (prev, grow) = loop {
+                let s = State(cur);
+                let grow = !s.is_shutdown() && s.sleeping() == 0 && s.live() < this.config.max_threads;
+                let next = if grow { cur + LIVE_ONE + UNPARK_ONE } else { cur - SEARCH_ONE };
+                match this.state.compare_exchange_weak(cur, next, SeqCst, SeqCst) {
+                    Ok(_) => break (s, grow),
+                    Err(actual) => cur = actual,
+                }
+            };
+            if grow {
+                // A failure gives the counts back (with the last searcher's re-check); the pool
+                // then lacks its spare worker until `start_spare` succeeds.
+                let _ = Self::start_reserved(this);
+            } else if prev.searching() == 1 && this.has_work_after_fence() {
+                // The last searcher found work; producers that pushed while it searched did not
+                // wake anyone, so hand over to the next worker if work is left in a lane.
                 this.notify_one();
+            }
+        } else {
+            let s = State(this.state.load(Relaxed));
+            if s.lacks_spare() && s.live() < this.config.max_threads {
+                // Only after a thread start failed: try again.
+                Self::start_spare(this);
             }
         }
         for job in batch {
             // `BlockingTask` catches the closure's panic; this guards the rest (and the counts).
-            let _ = catch_unwind(AssertUnwindSafe(move || job.run()));
+            guarded(move || job.run());
             // At shutdown, drop the batch (its rest stays queued) and drain with the others.
             if this.state().is_shutdown() {
                 break;
@@ -515,7 +637,8 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
                     // A waker claimed us meanwhile: we were woken after all.
                     self.state.fetch_add(LIVE_ONE, SeqCst);
                 }
-                keep_deadline = keep_deadline_from(now);
+                // Not now: ask again after another `keep_alive`, and sleep meanwhile.
+                keep_deadline = self.config.keep_alive.and_then(|k| now.checked_add(k.max(KEEP_ALIVE_RETRY_MIN)));
                 continue;
             }
             let timeout = keep_deadline.zip(now).map(|(d, now)| d.saturating_duration_since(now));
@@ -546,7 +669,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
         fence(SeqCst);
         self.queue.drain_all(|job: J| {
             if job.is_mandatory() {
-                let _ = catch_unwind(AssertUnwindSafe(move || job.run()));
+                guarded(move || job.run());
             } else {
                 drop_job(job);
             }
@@ -678,7 +801,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
 
 /// Cancel a job (its `Drop` reports the cancellation); a panic there must not take the worker.
 fn drop_job<J>(job: J) {
-    let _ = catch_unwind(AssertUnwindSafe(move || drop(job)));
+    guarded(move || drop(job));
 }
 
 // ===== producer handle =====
@@ -698,7 +821,7 @@ impl<J: Job, Q: JobQueue<J>> PoolHandle<J, Q> {
         let lane = self.lane.get_or_init(|| shared.queue.register());
         // Safety: the lane belongs to this handle, which is `!Sync`.
         unsafe { shared.queue.push(lane, job) };
-        shared.after_push(lane);
+        Shared::after_push(&self.shared, lane);
     }
 
     pub(crate) fn shared(&self) -> &Shared<J, Q> {

@@ -147,6 +147,27 @@ fn panicking_thread_hooks_keep_the_worker() {
     assert!(within_5s(move || pool.shutdown_timeout(Duration::from_secs(5))));
 }
 
+/// A hook panics with a payload whose own `Drop` panics: neither panic takes the worker.
+#[test]
+fn hook_panic_with_a_panicking_payload_keeps_the_worker() {
+    struct Bomb;
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("the payload's drop");
+        }
+    }
+    let pool = DefaultThreadPool::builder()
+        .core_threads(1)
+        .max_threads(1)
+        .on_thread_start(|| std::panic::panic_any(Bomb))
+        .on_thread_stop(|| std::panic::panic_any(Bomb))
+        .build()
+        .unwrap();
+    let task = pool.spawn(|| 3);
+    assert_eq!(within_5s(move || futures::executor::block_on(task).unwrap()), 3);
+    assert!(within_5s(move || pool.shutdown_timeout(Duration::from_secs(5))));
+}
+
 /// A task spawned after shutdown began is cancelled, not run.
 #[test]
 fn spawn_after_shutdown_is_cancelled() {
@@ -170,4 +191,41 @@ fn threads_above_core_exit_after_keep_alive() {
     // Idle for well over `keep_alive`: every thread above the core has exited.
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(pool.stats().threads, 1, "{:?}", pool.stats());
+}
+
+/// CPU time of the calling thread so far, in clock ticks (user + system).
+#[cfg(target_os = "linux")]
+fn thread_cpu_ticks() -> u64 {
+    let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+    // The fields after the name (which may hold spaces): the state is field 3, `utime` 14, `stime` 15.
+    let fields: Vec<&str> = stat.rsplit_once(')').unwrap().1.split_whitespace().collect();
+    fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+}
+
+/// With a zero `keep_alive`, an idle worker that may not leave (the core thread) sleeps: it must
+/// not come back at once to ask again, for ever.
+#[cfg(target_os = "linux")]
+#[test]
+fn zero_keep_alive_does_not_spin() {
+    let (tx, rx) = mpsc::channel();
+    let pool = DefaultThreadPool::builder()
+        .core_threads(1)
+        .max_threads(1)
+        .keep_alive(Some(Duration::ZERO))
+        .on_thread_stop(move || tx.send(thread_cpu_ticks()).unwrap())
+        .build()
+        .unwrap();
+    assert_eq!(futures::executor::block_on(pool.spawn(|| 1)).unwrap(), 1);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(pool.shutdown_timeout(Duration::from_secs(5)));
+    // A spinning worker would have used about 500 ms: 50 ticks at the usual 100 per second.
+    let ticks = rx.recv().unwrap();
+    assert!(ticks < 20, "the idle worker used {ticks} clock ticks of CPU");
+}
+
+/// A thread name the system cannot take is an error from `build`, not a panic.
+#[test]
+fn thread_name_with_nul_is_an_error() {
+    let err = DefaultThreadPool::builder().thread_name("gk\0blocking").build().unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 }

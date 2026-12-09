@@ -79,7 +79,7 @@ until the pool is dropped. Every handle gets its own ring, however many there ar
   once per thread that spawns often. A pool is `Send` but not `Sync`.
 - Shutdown starts when the last clone is dropped, or when `shutdown_timeout` is called. Running
   tasks finish. Queued mandatory tasks run. Other queued tasks are cancelled, and so are tasks
-  spawned afterwards. `shutdown_timeout` called from one of the pool's own threads does not wait,
+  spawned afterwards (unless a worker still on its way out takes one first). `shutdown_timeout` called from one of the pool's own threads does not wait,
   and returns `false`; called from another pool's thread, it waits.
 
 ```rust

@@ -30,7 +30,7 @@ use std::{
 
 use crossbeam_utils::CachePadded;
 
-use super::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, UnsafeCell, spin_hint};
+use super::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Backoff, UnsafeCell};
 
 /// Result of taking work.
 pub(crate) enum Pop<B> {
@@ -208,11 +208,12 @@ impl<J> Ring<J> {
         // Freeze. Wait until no stealer is copying a job out (`steal == real`; it takes a slot
         // read and a store), then set `steal` to `real + 1`: stealers read it as `Busy` and touch
         // no slot, and no claim can begin until we unfreeze.
+        let backoff = Backoff::new();
         let real = loop {
             let prev = self.head.load(Acquire);
             let (steal, real) = unpack(prev);
             if steal != real {
-                spin_hint();
+                backoff.snooze();
                 continue;
             }
             // Acquire: the last stealer's read of its slot happens before we move the slots.
@@ -450,20 +451,22 @@ impl<J: Send + 'static> JobQueue<J> for RingQueue<J> {
     unsafe fn drain_lane<F: FnMut(J)>(&self, lane: &RingLane<J>, mut f: F) {
         // SAFETY: the ring lives as long as `self`.
         let ring = unsafe { lane.ring() };
+        let backoff = Backoff::new();
         loop {
             match ring.steal() {
                 Pop::Taken(job) => f(job),
-                Pop::Busy => spin_hint(),
+                Pop::Busy => backoff.snooze(),
                 Pop::Empty => break,
             }
         }
     }
 
     fn drain_all<F: FnMut(J)>(&self, mut f: F) {
+        let backoff = Backoff::new();
         loop {
             match self.pop(0) {
                 Pop::Taken(batch) => batch.for_each(&mut f),
-                Pop::Busy => spin_hint(),
+                Pop::Busy => backoff.snooze(),
                 Pop::Empty => break,
             }
         }
@@ -509,7 +512,7 @@ mod tests {
         loop {
             match q.pop(0) {
                 Pop::Taken(mut j) => return j.next(),
-                Pop::Busy => spin_hint(),
+                Pop::Busy => std::hint::spin_loop(),
                 Pop::Empty => return None,
             }
         }
@@ -601,7 +604,7 @@ mod tests {
                                 seen[j].fetch_add(1, SeqCst);
                                 done.fetch_add(1, SeqCst);
                             }
-                            Pop::Busy => spin_hint(),
+                            Pop::Busy => std::hint::spin_loop(),
                             Pop::Empty if done.load(SeqCst) == JOBS => return,
                             Pop::Empty => std::thread::yield_now(),
                         }

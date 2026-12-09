@@ -81,8 +81,9 @@ impl Job for BlockingTask {
 ///   threads that spawn often should each hold a clone. A handle is `Send` but not `Sync`: move it
 ///   to a thread, or clone it there.
 /// - **Elastic.** It starts `core_threads` workers and adds one whenever a worker picks up a task
-///   while no other worker is idle, up to `max_threads`, so a task always finds a worker to wake
-///   (threads are started by pool threads, never by the spawning thread). A worker idle for
+///   while no other worker is idle, up to `max_threads`, so a task always finds a worker to wake.
+///   Threads are started by pool threads, not by the spawning thread; only after the system
+///   refused a thread does the next `spawn` try to start it. A worker idle for
 ///   `keep_alive` exits while more than `core_threads` workers exist and another one is idle.
 /// - **Wakes** follow tokio's protocol: a spawn costs the caller a `SeqCst` fence and one load of
 ///   the pool's state (it writes nothing the other handles share) and, only when no worker is
@@ -126,7 +127,8 @@ impl DefaultThreadPool {
 
     /// [`spawn`](Self::spawn) for work that must not be lost at shutdown (an `fsync`, a final
     /// write): if the pool shuts down while the task is still queued, it runs instead of being
-    /// cancelled. A task spawned after the shutdown began is still cancelled.
+    /// cancelled. A task spawned after the shutdown began is cancelled, unless a worker still
+    /// on its way out takes it first.
     pub fn spawn_mandatory<F, R>(&self, func: F) -> JoinHandle<R>
     where
         F: FnOnce() -> R + Send + 'static,
@@ -155,6 +157,9 @@ impl DefaultThreadPool {
     /// Running tasks finish, queued mandatory tasks run, the others are cancelled. Returns whether
     /// all threads exited in time; always `false` when called from one of this pool's threads
     /// (which cannot wait for itself). A timeout too large to represent waits as long as it takes.
+    ///
+    /// The timeout bounds the wait for the workers to finish their tasks. Once they have, the
+    /// call also waits, without a limit, for the `on_thread_stop` hooks to return.
     pub fn shutdown_timeout(&self, timeout: Duration) -> bool {
         self.handle.shared().shutdown(Some(timeout))
     }
@@ -249,7 +254,8 @@ impl BlockingPoolBuilder {
     }
 
     /// How long a thread beyond `core_threads` stays idle before it exits (default 10 s).
-    /// `None`, or a duration too large to represent (`Duration::MAX`): threads never exit.
+    /// `None`, or a duration too large to represent (`Duration::MAX`): threads never exit. Zero:
+    /// a thread exits as soon as it is idle (and another one is).
     #[must_use]
     pub fn keep_alive(mut self, keep_alive: Option<Duration>) -> Self {
         self.keep_alive = keep_alive;
@@ -274,7 +280,8 @@ impl BlockingPoolBuilder {
         self
     }
 
-    /// Thread name prefix (default `gk-blocking`; threads are named `<prefix>-<n>`).
+    /// Thread name prefix (default `gk-blocking`; threads are named `<prefix>-<n>`). A name with a
+    /// NUL byte makes [`build`](Self::build) fail.
     #[must_use]
     pub fn thread_name(mut self, name: impl Into<String>) -> Self {
         self.thread_name = name.into();
@@ -311,6 +318,9 @@ impl BlockingPoolBuilder {
     }
 
     /// Start the pool (its `core_threads` threads).
+    ///
+    /// # Errors
+    /// If a thread cannot be started, or the thread name contains a NUL byte.
     pub fn build(self) -> io::Result<DefaultThreadPool> {
         let max_threads = self.max_threads.clamp(1, idle::MAX_THREADS);
         let config = Config {
@@ -322,6 +332,8 @@ impl BlockingPoolBuilder {
             stack_size: self.stack_size,
             on_start: self.on_thread_start,
             on_stop: self.on_thread_stop,
+            #[cfg(all(test, not(loom)))]
+            refused_starts: std::sync::atomic::AtomicUsize::new(0),
         };
         let capacity = self.queue_capacity.clamp(MIN_RING, MAX_RING).next_power_of_two();
         let handle = Shared::start(RingQueue::new(capacity), config)?;
@@ -357,6 +369,35 @@ mod tests {
         let (task, handle) = new_task(|| 1);
         drop(BlockingTask { task: Some(task), mandatory: false });
         assert!(futures::executor::block_on(handle).unwrap_err().is_cancelled());
+    }
+
+    /// The system refuses the spare worker's thread while the only worker takes a task that
+    /// blocks. The next spawn sees the pool without a spare worker and starts it, so its task
+    /// does not wait behind the blocked one.
+    #[test]
+    fn refused_thread_start_is_retried_by_the_next_spawn() {
+        use std::sync::mpsc;
+
+        let pool = DefaultThreadPool::builder().core_threads(1).max_threads(2).keep_alive(None).build().unwrap();
+        pool.handle.shared().refuse_thread_starts(1);
+        let (release, gate) = mpsc::channel::<()>();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let held = pool.spawn(move || {
+            started_tx.send(()).unwrap();
+            gate.recv().is_ok()
+        });
+        // The worker tried to start the spare one before it ran the task.
+        started_rx.recv().unwrap();
+        assert_eq!(pool.stats().threads, 1);
+
+        let (ran_tx, ran_rx) = mpsc::channel::<()>();
+        let second = pool.spawn(move || ran_tx.send(()).unwrap());
+        ran_rx.recv_timeout(Duration::from_secs(5)).expect("the second task waits behind the blocked one");
+        assert_eq!(pool.stats().threads, 2);
+
+        release.send(()).unwrap();
+        assert!(futures::executor::block_on(held).unwrap());
+        futures::executor::block_on(second).unwrap();
     }
 
     #[test]

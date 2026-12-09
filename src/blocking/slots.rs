@@ -4,7 +4,7 @@
 
 use std::sync::atomic::Ordering::{Acquire, Release, SeqCst};
 
-use super::sync::{AtomicBool, AtomicU32, AtomicU64, Unparker, UnsafeCell, thread, yield_now};
+use super::sync::{AtomicBool, AtomicU32, AtomicU64, Backoff, Unparker, UnsafeCell, is_finished, thread};
 
 /// One bit per slot. Every operation is a `SeqCst` read-modify-write: the sleeping bits take part
 /// in the pool's handshakes with the state word (see the `pool` module docs).
@@ -84,11 +84,11 @@ impl Bitmap {
 const HANDLE_EMPTY: u32 = 0;
 /// A spawner (storing) or a shutdown (joining) owns the handle cell.
 const HANDLE_BUSY: u32 = 1;
-/// The handle cell holds the `JoinHandle` of the slot's last occupant.
+/// The handle cell holds a `JoinHandle` (the slot's last occupant's, at least).
 const HANDLE_READY: u32 = 2;
 
-/// A worker's slot. A worker occupies one from its start until its thread is done with the pool;
-/// then the slot is free for the next one.
+/// A worker's slot. A worker occupies one from its start until it has left the pool's counts;
+/// then the slot is free for the next one, while the thread may still run its stop hook.
 pub(crate) struct Slot {
     /// Set by whoever claimed this worker's sleeping bit, after it copied `unparker`.
     pub(crate) notified: AtomicBool,
@@ -98,8 +98,9 @@ pub(crate) struct Slot {
     unparker: UnsafeCell<Option<Unparker>>,
     /// `HANDLE_*`: who owns `handle`.
     handle_state: AtomicU32,
-    /// The `JoinHandle` of the slot's last occupant, for `shutdown` to join.
-    handle: UnsafeCell<Option<thread::JoinHandle<()>>>,
+    /// For `shutdown` to join: the `JoinHandle` of the slot's last occupant, and those of earlier
+    /// occupants whose threads had not finished when the next one was started.
+    handle: UnsafeCell<Vec<thread::JoinHandle<()>>>,
 }
 
 // SAFETY: `unparker` is written by the occupant only before its sleeping bit is first set, and read
@@ -116,7 +117,7 @@ impl Slot {
             notified: AtomicBool::new(false),
             unparker: UnsafeCell::new(None),
             handle_state: AtomicU32::new(HANDLE_EMPTY),
-            handle: UnsafeCell::new(None),
+            handle: UnsafeCell::new(Vec::new()),
         }
     }
 
@@ -138,8 +139,8 @@ impl Slot {
         self.unparker.with(|u| unsafe { (*u).clone() }).expect("a worker records its unparker before it sleeps")
     }
 
-    /// The spawner of a new occupant takes the handle cell (dropping the last occupant's
-    /// `JoinHandle`: that thread is done with the pool). `false` if a shutdown is joining it.
+    /// The spawner of a new occupant takes the handle cell (dropping the `JoinHandle`s of the
+    /// earlier occupants whose threads have finished). `false` if a shutdown is joining it.
     pub(crate) fn begin_store(&self) -> bool {
         let mut s = self.handle_state.load(Acquire);
         loop {
@@ -153,7 +154,7 @@ impl Slot {
         }
         if s == HANDLE_READY {
             // SAFETY: `HANDLE_BUSY` is ours: nobody else touches the cell.
-            drop(self.handle.with_mut(|h| unsafe { (*h).take() }));
+            self.handle.with_mut(|h| unsafe { (*h).retain(|handle| !is_finished(handle)) });
         }
         true
     }
@@ -163,16 +164,19 @@ impl Slot {
     /// # Safety
     /// After a `begin_store` that returned `true`, by the same thread.
     pub(crate) unsafe fn end_store(&self, handle: Option<thread::JoinHandle<()>>) {
-        let ready = handle.is_some();
         // SAFETY: `HANDLE_BUSY` is ours (the caller's contract).
-        self.handle.with_mut(|h| unsafe { *h = handle });
+        let ready = self.handle.with_mut(|h| unsafe {
+            (*h).extend(handle);
+            !(*h).is_empty()
+        });
         // Release: the handle before the state that hands it over.
         self.handle_state.store(if ready { HANDLE_READY } else { HANDLE_EMPTY }, Release);
     }
 
-    /// Join the slot's last occupant, if its handle is here (shutdown). Waits for a spawner that
-    /// is storing one, and for another shutdown that is joining it.
+    /// Join the threads whose handles are here (shutdown). Waits for a spawner that is storing
+    /// one, and for another shutdown that is joining them.
     pub(crate) fn join(&self) {
+        let backoff = Backoff::new();
         loop {
             match self.handle_state.load(Acquire) {
                 HANDLE_EMPTY => return,
@@ -181,14 +185,14 @@ impl Slot {
                         continue;
                     }
                     // SAFETY: `HANDLE_BUSY` is ours.
-                    if let Some(handle) = self.handle.with_mut(|h| unsafe { (*h).take() }) {
+                    for handle in self.handle.with_mut(|h| unsafe { std::mem::take(&mut *h) }) {
                         let _ = handle.join();
                     }
                     // After the join: another shutdown waiting here returns once the thread is gone.
                     self.handle_state.store(HANDLE_EMPTY, Release);
                     return;
                 }
-                _ => yield_now(),
+                _ => backoff.snooze(),
             }
         }
     }

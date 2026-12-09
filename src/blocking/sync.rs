@@ -5,13 +5,17 @@
 mod imp {
     pub(crate) use std::{
         sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, fence},
-        thread::{self, yield_now},
+        thread,
     };
 
-    /// A busy-wait step (another thread is in the middle of a two-step operation).
+    /// Paces a wait for another thread (it is in the middle of a two-step operation, or about to
+    /// publish work): `spin` backs off exponentially, `snooze` does too and then yields the thread.
+    pub(crate) use crossbeam_utils::Backoff;
+
+    /// Whether the thread of `handle` has finished.
     #[inline]
-    pub(crate) fn spin_hint() {
-        std::hint::spin_loop();
+    pub(crate) fn is_finished(handle: &thread::JoinHandle<()>) -> bool {
+        handle.is_finished()
     }
 
     /// Parks the thread that created it (`std::thread::park`, a futex on Linux).
@@ -75,11 +79,30 @@ mod imp {
             Arc, Mutex,
             atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, fence},
         },
-        thread::{self, yield_now},
+        thread,
     };
 
-    pub(crate) fn spin_hint() {
-        loom::thread::yield_now();
+    /// `crossbeam_utils::Backoff` for the models: every step yields to loom's scheduler, which
+    /// does not run the other thread otherwise.
+    pub(crate) struct Backoff;
+
+    impl Backoff {
+        pub(crate) fn new() -> Self {
+            Self
+        }
+
+        pub(crate) fn spin(&self) {
+            loom::thread::yield_now();
+        }
+
+        pub(crate) fn snooze(&self) {
+            loom::thread::yield_now();
+        }
+    }
+
+    /// loom's `JoinHandle` cannot tell: the models keep every handle until the shutdown.
+    pub(crate) fn is_finished(_handle: &thread::JoinHandle<()>) -> bool {
+        false
     }
 
     // The one mutex left, in the loom models only (the shipped `Parker` is `thread::park`): a flag

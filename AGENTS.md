@@ -49,7 +49,8 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
 - `src/blocking/gk_arc.rs`: `GkArc`, the intrusive `u32` reference counter, and its macros. Crate-private. The
   pool shares `Shared` through it.
 - `src/blocking/sync.rs`: std or loom primitives, chosen by `cfg(loom)`. Its loom `Parker` is the one mutex in the
-  repository, and it is not shipped.
+  repository, and it is not shipped. `Backoff` (crossbeam's, or a loom stand-in that yields) paces every wait for
+  another thread: use it, not a bare spin loop.
 - `src/blocking/loom_tests.rs`: loom models, compiled only with `--cfg loom`.
 - `tests/pool.rs`: integration tests of the public API only.
 - `benches/pool.rs`: criterion benchmarks of the public API; each case leans on one part of the synchronisation (its
@@ -143,7 +144,7 @@ This file outranks every skill page.
    provenance: the MPMC queue and its `adaptif-gatotkaca-utils` Treiber stack were removed. The miri command passes
    under `-Zmiri-strict-provenance`. Keep it passing: a new pointer round-trip must not rely on exposed provenance.
 6. **`crossbeam-utils` is the only utility dependency.** `crossbeam-utils = "0.8"` provides `CachePadded` for `pool.rs`
-   and `queue.rs`. A version change is an upgrade task (`general/upgrade/version-delta-analyst.md`), not a number
+   and `queue.rs`, and `Backoff` (through `sync.rs`) for the waits (user decision, 2026-12-09). A version change is an upgrade task (`general/upgrade/version-delta-analyst.md`), not a number
    edit. This replaces the former `adaptif-gatotkaca-utils` rule (2026-12-09).
 7. **Commits only when the user asks, with no `Co-Authored-By` trailer.** Reason: user decision (2026-12-09). The
    skill library's default, a commit at every finished phase, is not adopted here.
@@ -164,6 +165,11 @@ This file outranks every skill page.
 12. **No mutex in the shipped code.** No `Mutex`, `RwLock` or lock-like spin loop guards shared data: task, queue,
     sleepers, threads and the shutdown waiter all hand over with atomics (`task.rs`, `queue.rs`, `slots.rs`,
     `pool.rs` module docs). The one mutex is loom's `Parker` stand-in in `sync.rs`, under `cfg(loom)`. A short wait
-    for another thread's two-step operation (a steal's claim, a ring's growth, a spawner storing a `JoinHandle`) is
-    allowed where the docs name it. Reason: user decision (2026-12-09), to remove all the mutexes for performance;
+    for another thread's two-step operation (a steal's claim, a ring's growth, a spawner storing a `JoinHandle`, a
+    worker being started that waits for a leaving worker's slot) is allowed where the docs name it, paced by `Backoff`. Reason: user decision (2026-12-09), to remove all the mutexes for performance;
     measured with `benches/pool.rs`.
+13. **A thread start that fails is retried, and a producer may do it.** Growth counts the new worker in the
+    searcher's own state change, so the pool below `max_threads` always has a spare worker; when the system refuses
+    the thread, the next push or the next job taken starts it (`State::lacks_spare`, `pool.rs` module docs,
+    "Growth"). That push is the one case where a thread starts on a producer's thread. Reason: user decision
+    (2026-12-09), to close the case where a queued task waited behind a blocked one.
