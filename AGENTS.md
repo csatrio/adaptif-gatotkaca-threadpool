@@ -72,11 +72,19 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
 | Package check, no upload | `cargo publish --dry-run` (add `--allow-dirty` while uncommitted) |
 | Loom models: pool, queue, task, idle, sync, gk_arc | `RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=2 CARGO_TARGET_DIR=target/loom cargo test --lib --release blocking::loom_tests` |
 | Miri: queue, slots, task, gk_arc, and the pool's unit tests that start a pool | `MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" cargo +nightly miri test --lib -- blocking::queue blocking::gk_arc blocking::slots task:: blocking::tests::spawn_returns_the_output blocking::tests::panic_is_a_join_error blocking::tests::dropped_task` |
+| Miri, many seeds: the pool under miri's scheduling and weak memory | `MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-many-seeds=0..256" cargo +nightly miri test --lib -- elastic_pool_stress blocking::tests::spawn_returns blocking::tests::refused blocking::tests::panic_is` |
+| ThreadSanitizer (needs the nightly `rust-src` component) | `TSAN_OPTIONS="symbolize=0 halt_on_error=1" RUSTFLAGS="-Zsanitizer=thread" CARGO_TARGET_DIR=target/tsan cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --lib --tests` |
 | Benchmarks | `cargo bench --bench pool` (`-- --save-baseline <name>` on one revision, `-- --baseline <name>` on the other) |
 
 "Done" means the format check, clippy with `-D warnings`, and `cargo test` pass. A change to the code the loom
-models or miri cover also runs those (loom about 2 min here, miri about 50 s). Miri needs the nightly `miri` component. The miri
+models or miri cover also runs those (loom about 2.5 min here, miri about 50 s). Miri needs the nightly `miri` component. The miri
 command runs with strict provenance on (Rules, item 5). Report only the runs you did.
+
+The many-seeds miri run and ThreadSanitizer (a few minutes each, not timed) are for a change to
+the growth, keep-alive or shutdown code, or to an ordering. ThreadSanitizer does not model fences: it reports a data
+race where a `fence` is the only synchronization for plain memory (`GkArc` uses an `Acquire` load for that reason),
+and it says nothing about the `SeqCst` fence handshake, which is loom's to check. Keep `symbolize=0`: with it off,
+a report waits for minutes on the symbolizer and looks like a hang; resolve the addresses with `llvm-symbolizer`.
 
 ## Skills
 Skill pages live in the gatotkaca skills library at `/home/csatrio/rust-dev/gatotkaca-skills/`. They are not copied
@@ -134,7 +142,10 @@ This file outranks every skill page.
    jobs appear only in some interleavings. At set-up all 7 models passed, including the two `should_panic` ones,
    which show that the models catch the weaker fences. On 2026-12-09, after the mutexes went, there are 16, and 18
    after that day's second correctness pass (a job stranded behind a parking non-searcher, and a `shutdown` waiter
-   not woken by a late keep-alive leaver: both models failed before their fixes). Model
+   not woken by a late keep-alive leaver: both models failed before their fixes). 20 since the keep-alive models
+   (`keep_alive_leave_races_*`): loom has no clock, so they run with a zero `keep_alive`, under which a worker asks
+   to leave once per park (`cfg!(loom)` in `park`). Every pool model ends with `assert_all_left`: the state word
+   after `shutdown` is the shutdown bit alone, so a count taken or given back once too often fails the model. Model
    threads make one attempt and stop on `Busy` rather than retry: two threads spinning on `Busy` make loom explore
    unbounded schedules (it reports "maximum number of branches") without any real livelock.
 4. **The `SeqCst` fences and read-modify-writes are load-bearing.** `state_after_publish`, `has_work_after_fence` and

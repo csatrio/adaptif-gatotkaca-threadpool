@@ -400,6 +400,50 @@ mod tests {
         futures::executor::block_on(second).unwrap();
     }
 
+    /// Several handles spawn in bursts on a pool that grows and, in the pauses, shrinks on a
+    /// short keep-alive, then the pool shuts down; many rounds. Every task's output arrives, and
+    /// every thread leaves. (Under miri: fewer and smaller rounds, with its scheduling and weak
+    /// memory; run it there with several seeds.)
+    #[test]
+    fn elastic_pool_stress() {
+        let (rounds, bursts, tasks) = if cfg!(miri) { (2, 3, 5u64) } else { (40, 40, 20u64) };
+        for round in 0..rounds {
+            let pool =
+                DefaultThreadPool::builder().core_threads(1).max_threads(4).keep_alive(Some(Duration::from_millis(1))).build().unwrap();
+            let producers: Vec<_> = (0..3)
+                .map(|_| {
+                    let pool = pool.clone();
+                    std::thread::spawn(move || {
+                        let mut sum = 0;
+                        for burst in 0..bursts {
+                            let handles: Vec<_> = (0..tasks)
+                                .map(|i| {
+                                    pool.spawn(move || {
+                                        if i % 7 == 0 {
+                                            std::thread::sleep(Duration::from_micros(200));
+                                        }
+                                        i
+                                    })
+                                })
+                                .collect();
+                            sum += handles.into_iter().map(|h| futures::executor::block_on(h).unwrap()).sum::<u64>();
+                            // Idle for longer than the keep-alive now and then, so threads leave.
+                            if burst % 10 == 0 {
+                                std::thread::sleep(Duration::from_millis(3));
+                            }
+                        }
+                        sum
+                    })
+                })
+                .collect();
+            for p in producers {
+                assert_eq!(p.join().unwrap(), bursts * (0..tasks).sum::<u64>(), "round {round}");
+            }
+            assert!(pool.shutdown_timeout(Duration::from_secs(if cfg!(miri) { 600 } else { 10 })), "round {round}");
+            assert_eq!(pool.stats().threads, 0, "round {round}");
+        }
+    }
+
     #[test]
     fn every_task_runs() {
         let pool = DefaultThreadPool::builder().core_threads(2).max_threads(4).build().unwrap();

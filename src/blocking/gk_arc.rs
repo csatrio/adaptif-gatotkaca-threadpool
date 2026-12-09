@@ -32,7 +32,7 @@ use std::{
     sync::atomic::Ordering::{Acquire, Relaxed, Release},
 };
 
-use super::sync::{AtomicU32, fence};
+use super::sync::AtomicU32;
 
 /// A clone beyond this many owners aborts the process, as `Arc` does. The headroom above it keeps
 /// the count from wrapping while other threads are between their increment and the abort.
@@ -146,8 +146,12 @@ impl<T: Intrusive> GkArc<T> {
     /// The caller is the last owner, calls this once, and does not use the handle afterwards.
     #[inline]
     unsafe fn take_last(&mut self) -> Box<T> {
-        // See the other owners' writes before the value is dropped or moved.
-        fence(Acquire);
+        // See the other owners' writes before the value is dropped or moved: the count's value
+        // comes from the read-modify-writes that follow their `Release` decrements, so an
+        // `Acquire` load of it synchronizes with each of them. (`fence(Acquire)` would do as
+        // well, but ThreadSanitizer does not model fences and then reports this drop as a race;
+        // std's `Arc` makes the same choice under the sanitizer.)
+        self.count().load(Acquire);
         // Back to 1 before the caller of `drop` or the new owner sees the value (module
         // invariants).
         self.count().store(1, Relaxed);

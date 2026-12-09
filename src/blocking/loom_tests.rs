@@ -12,6 +12,7 @@ use std::{
 
 use super::{
     gk_arc::{GkArc, gk_arc, gk_arc_struct},
+    idle::SHUTDOWN,
     pool::{Config, Job, PoolHandle, Shared},
     queue::{JobQueue, Pop, RingQueue},
     sync::{Arc, AtomicU64, AtomicUsize, Parker, Unparker, UnsafeCell, fence, thread},
@@ -63,10 +64,22 @@ fn pool(threads: usize) -> PoolHandle<TestJob, RingQueue<TestJob>> {
 
 /// A pool of `core` workers that grows to `max`, on rings of 2 jobs, no keep-alive, no spin.
 fn elastic_pool<J: Job>(core: usize, max: usize) -> PoolHandle<J, RingQueue<J>> {
+    pool_with(core, max, None)
+}
+
+/// A pool of one core worker and one more, both started idle, with a zero keep-alive: loom has
+/// no clock, so each worker asks to leave once, as it parks (and may, if the other one sleeps).
+fn keep_alive_pool() -> PoolHandle<TestJob, RingQueue<TestJob>> {
+    let handle = pool_with(1, 2, Some(std::time::Duration::ZERO));
+    handle.model_start_worker();
+    handle
+}
+
+fn pool_with<J: Job>(core: usize, max: usize, keep_alive: Option<std::time::Duration>) -> PoolHandle<J, RingQueue<J>> {
     let config = Config {
         core_threads: core,
         max_threads: max,
-        keep_alive: None,
+        keep_alive,
         spin: std::time::Duration::ZERO,
         thread_name: "loom-blocking".into(),
         stack_size: None,
@@ -74,6 +87,13 @@ fn elastic_pool<J: Job>(core: usize, max: usize) -> PoolHandle<J, RingQueue<J>> 
         on_stop: None,
     };
     Shared::start(RingQueue::new(2), config).unwrap()
+}
+
+/// After a `shutdown` that returned `true`: no worker is counted in any way, and nothing is
+/// queued. A count taken or given back once too often shows here.
+fn assert_all_left<J: Job>(handle: &PoolHandle<J, RingQueue<J>>) {
+    let (state, queued) = handle.shared().snapshot();
+    assert_eq!((state.0, queued), (SHUTDOWN, 0), "{state:?}");
 }
 
 fn model(f: impl Fn() + Sync + Send + 'static) {
@@ -209,6 +229,7 @@ fn no_lost_wakeup() {
             done.park(None);
         }
         assert!(handle.shared().shutdown(None));
+        assert_all_left(&handle);
         assert_eq!((ran.load(SeqCst), canceled.load(SeqCst)), (1, 0));
     });
 }
@@ -226,6 +247,7 @@ fn two_workers_two_jobs() {
             done.park(None);
         }
         assert!(handle.shared().shutdown(None));
+        assert_all_left(&handle);
         assert_eq!(canceled.load(SeqCst), 0);
     });
 }
@@ -243,6 +265,7 @@ fn growth_races_shutdown() {
         handle.schedule(TestJob::new(&ran, &canceled, &done, true));
         handle.schedule(TestJob::new(&ran, &canceled, &done, true));
         assert!(handle.shared().shutdown(None));
+        assert_all_left(&handle);
         // Mandatory jobs queued before the shutdown run.
         assert_eq!((ran.load(SeqCst), canceled.load(SeqCst)), (2, 0));
     });
@@ -299,6 +322,7 @@ fn parking_non_searcher_sees_the_job_left_behind() {
             done.park(None);
         }
         assert!(handle.shared().shutdown(None));
+        assert_all_left(&handle);
     });
 }
 
@@ -316,6 +340,39 @@ fn shutdown_waits_for_a_late_leaver() {
         };
         assert!(handle.shared().shutdown(None));
         late.join().unwrap();
+        assert_all_left(&handle);
+    });
+}
+
+/// A push races a worker leaving on keep-alive: the waker may claim the leaver (which takes its
+/// live count back), or wake the other worker, which then starts a new one and may have to wait
+/// for the leaver's slot (or give up, if the leaver came back). The job runs, and the counts
+/// still add up at the shutdown (a wrong count is a loom deadlock there).
+#[test]
+fn keep_alive_leave_races_push() {
+    model(|| {
+        let (ran, canceled) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let done = Parker::new();
+        let handle = keep_alive_pool();
+        handle.schedule(TestJob::new(&ran, &canceled, &done, false));
+        while ran.load(SeqCst) == 0 {
+            done.park(None);
+        }
+        assert!(handle.shared().shutdown(None));
+        assert_all_left(&handle);
+        assert_eq!((ran.load(SeqCst), canceled.load(SeqCst)), (1, 0));
+    });
+}
+
+/// The shutdown races a worker leaving on keep-alive: the sweep may claim the leaver after it
+/// left the live count, so it comes back and leaves again, perhaps as the last one. `shutdown`
+/// returns, with every thread joined (loom fails a model that leaves a thread running).
+#[test]
+fn keep_alive_leave_races_shutdown() {
+    model(|| {
+        let handle = keep_alive_pool();
+        assert!(handle.shared().shutdown(None));
+        assert_all_left(&handle);
     });
 }
 
@@ -336,6 +393,7 @@ fn shutdown_races_push() {
         };
         assert!(handle.shared().shutdown(None));
         producer.join().unwrap();
+        assert_all_left(&handle);
         // `handle` is alive: a job left queued would not have been dropped yet.
         assert_eq!(ran.load(SeqCst) + canceled.load(SeqCst), 1);
     });
@@ -358,6 +416,7 @@ fn shutdown_keeps_earlier_mandatory_job() {
         };
         handle.schedule(TestJob::new(&ran_l, &canceled_l, &unused, false));
         shutter.join().unwrap();
+        assert_all_left(&handle);
         assert_eq!((ran_m.load(SeqCst), canceled_m.load(SeqCst)), (1, 0));
         assert_eq!(ran_l.load(SeqCst) + canceled_l.load(SeqCst), 1);
     });

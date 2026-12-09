@@ -637,8 +637,10 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
                     // A waker claimed us meanwhile: we were woken after all.
                     self.state.fetch_add(LIVE_ONE, SeqCst);
                 }
-                // Not now: ask again after another `keep_alive`, and sleep meanwhile.
-                keep_deadline = self.config.keep_alive.and_then(|k| now.checked_add(k.max(KEEP_ALIVE_RETRY_MIN)));
+                // Not now: ask again after another `keep_alive`, and sleep meanwhile. (loom has no
+                // clock: in the models, with a zero `keep_alive`, a worker asks once per park.)
+                keep_deadline =
+                    if cfg!(loom) { None } else { self.config.keep_alive.and_then(|k| now.checked_add(k.max(KEEP_ALIVE_RETRY_MIN))) };
                 continue;
             }
             let timeout = keep_deadline.zip(now).map(|(d, now)| d.saturating_duration_since(now));
@@ -826,6 +828,13 @@ impl<J: Job, Q: JobQueue<J>> PoolHandle<J, Q> {
 
     pub(crate) fn shared(&self) -> &Shared<J, Q> {
         &self.shared
+    }
+
+    /// For the loom models: one more worker, started idle (as growth starts one).
+    #[cfg(loom)]
+    pub(crate) fn model_start_worker(&self) {
+        assert!(self.shared.reserve_worker(|_| true));
+        assert!(Shared::start_reserved(&self.shared).unwrap());
     }
 }
 
