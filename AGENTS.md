@@ -74,7 +74,7 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
 | Benchmarks | `cargo bench --bench pool` (`-- --save-baseline <name>` on one revision, `-- --baseline <name>` on the other) |
 
 "Done" means the format check, clippy with `-D warnings`, and `cargo test` pass. A change to the code the loom
-models or miri cover also runs those (about 50 s each here). Miri needs the nightly `miri` component. The miri
+models or miri cover also runs those (loom about 2 min here, miri about 50 s). Miri needs the nightly `miri` component. The miri
 command runs with strict provenance on (Rules, item 5). Report only the runs you did.
 
 ## Skills
@@ -131,7 +131,9 @@ This file outranks every skill page.
 3. **Lock-free changes need loom.** A change to the wake protocol (`pool.rs`, `idle.rs`, `slots.rs`), the ring
    (`queue.rs`), the task's state word (`task.rs`) or the fences runs the loom models. A model that fails is a finding, not a flake. Reason: lost wake-ups and stranded
    jobs appear only in some interleavings. At set-up all 7 models passed, including the two `should_panic` ones,
-   which show that the models catch the weaker fences. On 2026-12-09, after the mutexes went, there are 16. Model
+   which show that the models catch the weaker fences. On 2026-12-09, after the mutexes went, there are 16, and 18
+   after that day's second correctness pass (a job stranded behind a parking non-searcher, and a `shutdown` waiter
+   not woken by a late keep-alive leaver: both models failed before their fixes). Model
    threads make one attempt and stop on `Busy` rather than retry: two threads spinning on `Busy` make loom explore
    unbounded schedules (it reports "maximum number of branches") without any real livelock.
 4. **The `SeqCst` fences and read-modify-writes are load-bearing.** `state_after_publish`, `has_work_after_fence` and

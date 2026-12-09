@@ -62,7 +62,7 @@ fn pool(threads: usize) -> PoolHandle<TestJob, RingQueue<TestJob>> {
 }
 
 /// A pool of `core` workers that grows to `max`, on rings of 2 jobs, no keep-alive, no spin.
-fn elastic_pool(core: usize, max: usize) -> PoolHandle<TestJob, RingQueue<TestJob>> {
+fn elastic_pool<J: Job>(core: usize, max: usize) -> PoolHandle<J, RingQueue<J>> {
     let config = Config {
         core_threads: core,
         max_threads: max,
@@ -245,6 +245,77 @@ fn growth_races_shutdown() {
         assert!(handle.shared().shutdown(None));
         // Mandatory jobs queued before the shutdown run.
         assert_eq!((ran.load(SeqCst), canceled.load(SeqCst)), (2, 0));
+    });
+}
+
+/// A job that first waits for another job's flag (if `after`), then sets its own (if `set`).
+struct ChainJob {
+    after: Option<(Arc<AtomicUsize>, Parker)>,
+    set: Option<(Arc<AtomicUsize>, Unparker)>,
+    ran: Arc<AtomicUsize>,
+    done: Unparker,
+}
+
+impl Job for ChainJob {
+    fn run(self) {
+        if let Some((flag, parker)) = &self.after {
+            while flag.load(SeqCst) == 0 {
+                parker.park(None);
+            }
+        }
+        if let Some((flag, waiter)) = &self.set {
+            flag.store(1, SeqCst);
+            waiter.unpark();
+        }
+        self.ran.fetch_add(1, SeqCst);
+        self.done.unpark();
+    }
+
+    fn is_mandatory(&self) -> bool {
+        false
+    }
+}
+
+/// A worker that ran a job and does not become a searcher (the other worker searches) parks
+/// while that searcher takes a job that blocks: the job queued behind it must still wake the
+/// parking worker. Here the first job waits for the second, so a stranded job is a loom deadlock.
+#[test]
+fn parking_non_searcher_sees_the_job_left_behind() {
+    model(|| {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let done = Parker::new();
+        let handle = elastic_pool::<ChainJob>(2, 2);
+        // One worker runs this and is no longer a searcher.
+        handle.schedule(ChainJob { after: None, set: None, ran: ran.clone(), done: done.unparker() });
+        while ran.load(SeqCst) < 1 {
+            done.park(None);
+        }
+        let flag = Arc::new(AtomicUsize::new(0));
+        let blocked = Parker::new();
+        let wake_blocked = blocked.unparker();
+        handle.schedule(ChainJob { after: Some((flag.clone(), blocked)), set: None, ran: ran.clone(), done: done.unparker() });
+        handle.schedule(ChainJob { after: None, set: Some((flag, wake_blocked)), ran: ran.clone(), done: done.unparker() });
+        while ran.load(SeqCst) < 3 {
+            done.park(None);
+        }
+        assert!(handle.shared().shutdown(None));
+    });
+}
+
+/// A worker that left the live count on keep-alive just as the shutdown began, and was claimed by
+/// the sweep, takes its live count back after the last worker left (and woke the thread in
+/// `shutdown`), then leaves again: `shutdown` must still be woken (a lost wake-up is a loom
+/// deadlock).
+#[test]
+fn shutdown_waits_for_a_late_leaver() {
+    model(|| {
+        let handle = pool(1);
+        let late = {
+            let handle = handle.clone();
+            thread::spawn(move || handle.shared().model_late_leaver())
+        };
+        assert!(handle.shared().shutdown(None));
+        late.join().unwrap();
     });
 }
 

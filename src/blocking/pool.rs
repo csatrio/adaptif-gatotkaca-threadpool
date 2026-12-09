@@ -7,16 +7,21 @@
 //!   and searching. The producer writes nothing shared beyond its own lane unless it wakes someone,
 //!   so producers on different handles do not bounce the state word's cache line between them.
 //! - A worker with nothing to do becomes a searcher (at most about half the workers search),
-//!   scans, and parks: it becomes claimable, then leaves the unparked (and searching) count. The
-//!   last searcher to park re-checks the queue and wakes a worker if a job slipped in. A searcher that finds a job leaves the searching count; if it was the last one
-//!   and more jobs are queued, it wakes the next worker.
+//!   scans, and parks: it becomes claimable, then leaves the unparked (and searching) count. A
+//!   worker that parks while nobody searches (the last searcher, or one that did not become a
+//!   searcher) re-checks the queue and wakes a worker if a job slipped in. A searcher that finds a
+//!   job leaves the searching count; if it was the last one and more jobs are queued, it wakes the
+//!   next worker.
 //! - Both sides order themselves with `SeqCst` fences: the worker changes the state word with a
 //!   read-modify-write, then fences before it looks at the queue again (`has_work_after_fence`).
 //!   Whichever fence comes first, the load after the other one sees the write before the first:
 //!   either the producer sees one fewer searcher or unparked worker (and wakes one), or the
 //!   worker's re-check sees the job. Every change that takes the searching count to 0 is
 //!   followed by such a re-check (parking, finding work, a failed thread start), so a job a
-//!   producer left to the searchers is never stranded.
+//!   producer left to the searchers is never stranded. The last searcher's wake finds nobody if
+//!   the other workers are still on their way to park (not yet counted as sleeping): so each of
+//!   them re-checks too, after it left the unparked count while nobody searches (since
+//!   2026-12-09; the `parking_non_searcher_sees_the_job_left_behind` model).
 //!
 //! Sleepers, without a lock. Each worker owns a slot of a fixed table of `max_threads` (claimed
 //! in the `used` bitmap, so `max_threads` also caps the threads); a parked worker that can be
@@ -43,7 +48,8 @@
 //! never finds the cell empty while the thread runs.)
 //! A worker that exits on keep-alive leaves its handle to be joined by `shutdown` or dropped by
 //! the slot's next spawner. The thread waiting in `shutdown` is registered in an `AtomicPtr`; a
-//! second caller polls.
+//! second caller polls. The last worker to leave takes the registration, so the waiter registers
+//! again whenever it finds a worker live after all (see "Shutdown", the keep-alive leaver).
 //!
 //! Growth (no thread is ever started on a producer's thread): a searcher that finds a job while no
 //! worker sleeps starts one more (counted as searching until it parks or finds work). So while the
@@ -67,7 +73,8 @@
 //! A producer that sees the bit while workers live does not drain its lane itself: the lane may
 //! hold mandatory jobs it queued before the shutdown, which the workers run. (A worker leaving on
 //! keep-alive just as the shutdown begins may take its live count back after `live` reached 0; it
-//! then drains and leaves again, as the last one.)
+//! then drains and leaves again, as the last one, and wakes the thread in `shutdown` again: the
+//! `shutdown_waits_for_a_late_leaver` model.)
 
 use std::{
     io,
@@ -480,8 +487,10 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
                 w.searching = was_searching;
                 return Parked::Shutdown;
             }
-        } else if was_searching && prev.searching() == 1 && self.has_work_after_fence() {
-            // A job pushed while we searched did not wake anyone (we were searching): look again.
+        } else if State(prev.0 - dec).searching() == 0 && self.has_work_after_fence() {
+            // Nobody searches now. A job pushed while a worker searched woke nobody, and the last
+            // searcher, if it found a job, could not wake us: we were not counted as sleeping
+            // yet. So look again, whether we searched or not; a wake may well choose us.
             self.notify_one();
         }
 
@@ -550,6 +559,15 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
         self.left(State(self.state.fetch_sub(dec, SeqCst)));
     }
 
+    /// For the loom models (they run without keep-alive): the counts of a worker that left the
+    /// live count on keep-alive, was claimed meanwhile (module docs, "Shutdown"), takes its live
+    /// count back and leaves at the shutdown.
+    #[cfg(loom)]
+    pub(crate) fn model_late_leaver(&self) {
+        self.state.fetch_add(LIVE_ONE + UNPARK_ONE, SeqCst);
+        self.exit(false);
+    }
+
     /// A live count was removed; `prev` is the state before. The last one to leave a shut-down
     /// pool cancels what producers pushed after the workers' drain (module docs, "Shutdown"), then
     /// wakes the thread waiting in [`shutdown`](Self::shutdown).
@@ -604,21 +622,29 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
         // A timeout too large for an `Instant` waits as long as it takes.
         let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
         let parker = Parker::new();
-        // Register to be woken by the last worker to leave. The waiter keeps its own reference,
-        // so the address stays ours while we may compare it below. If another caller is
-        // registered, poll instead.
+        // The last worker to leave wakes the thread registered in `waiter`, and takes that
+        // registration (its reference). `me` keeps the address ours while we compare it below.
         let me = Arc::new(parker.unparker());
-        let mine = Arc::into_raw(me.clone()).cast_mut();
-        let registered = self.waiter.compare_exchange(ptr::null_mut(), mine, AcqRel, Acquire).is_ok();
-        if !registered {
-            // SAFETY: from `Arc::into_raw` just above, not shared.
-            drop(unsafe { Arc::from_raw(mine) });
-        }
-        let poll = (!registered).then_some(Duration::from_millis(1));
+        let mine = Arc::as_ptr(&me).cast_mut();
         let in_time = loop {
+            // Register before every look at the state, not once: a worker leaving on keep-alive
+            // as the shutdown began may take its live count back after the last worker took our
+            // registration, and then leaves as the last one itself (module docs, "Shutdown").
+            // A read-modify-write, so it sees the last worker's swap. If another caller is
+            // registered, poll instead.
+            let offered = Arc::into_raw(me.clone()).cast_mut();
+            let registered = match self.waiter.compare_exchange(ptr::null_mut(), offered, AcqRel, Acquire) {
+                Ok(_) => true,
+                Err(current) => {
+                    // SAFETY: from `Arc::into_raw` just above, not shared.
+                    drop(unsafe { Arc::from_raw(offered) });
+                    current == mine
+                }
+            };
             if self.state().live() == 0 {
                 break true;
             }
+            let poll = (!registered).then_some(Duration::from_millis(1));
             match deadline {
                 None => parker.park(poll),
                 Some(d) => {
@@ -631,7 +657,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
             }
         };
         // Unregister, unless the last worker took the registration (and drops it).
-        if registered && self.waiter.compare_exchange(mine, ptr::null_mut(), AcqRel, Acquire).is_ok() {
+        if self.waiter.compare_exchange(mine, ptr::null_mut(), AcqRel, Acquire).is_ok() {
             // SAFETY: the reference the registration held; `me` keeps the address from reuse.
             drop(unsafe { Arc::from_raw(mine) });
         }

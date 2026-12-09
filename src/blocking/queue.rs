@@ -201,6 +201,10 @@ impl<J> Ring<J> {
     /// Only the producer calls it.
     #[cold]
     unsafe fn grow(&self, tail: u32) -> u32 {
+        // Before the freeze: a panic while frozen would leave the stealers at `Busy` for ever.
+        // Only the producer stores `mask`.
+        let capacity = self.mask.load(Relaxed) + 1;
+        assert!(capacity < RING_LIMIT, "more than {RING_LIMIT} tasks queued on one pool handle");
         // Freeze. Wait until no stealer is copying a job out (`steal == real`; it takes a slot
         // read and a store), then set `steal` to `real + 1`: stealers read it as `Busy` and touch
         // no slot, and no claim can begin until we unfreeze.
@@ -216,10 +220,8 @@ impl<J> Ring<J> {
                 break real;
             }
         };
-        let old_mask = self.mask.load(Relaxed);
+        let old_mask = capacity - 1;
         let old = self.slots.load(Relaxed);
-        let capacity = old_mask + 1;
-        assert!(capacity < RING_LIMIT, "more than {RING_LIMIT} tasks queued on one pool handle");
         let new_mask = 2 * capacity - 1;
         let new = alloc_slots::<J>(2 * capacity);
         let mut i = real;

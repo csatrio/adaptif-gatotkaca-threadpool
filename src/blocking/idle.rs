@@ -5,8 +5,9 @@
 //! One `AtomicU64`: `searching | unparked << 16 | live << 32 | shutdown << 63`.
 //!
 //! - `live`: worker threads that exist (or are being started).
-//! - `unparked`: live workers not on the sleeper list (running a job, searching, or about to park).
-//!   `live - unparked` is the length of the sleeper list whenever its lock is free.
+//! - `unparked`: live workers not counted as sleeping (running a job, searching, or about to
+//!   park). `live - unparked` is the number of workers counted as sleeping (the `pool` module
+//!   docs, "Sleepers", say how the sleeping bitmap follows it).
 //! - `searching`: workers looking for a job. While one searches, a producer does not wake anyone:
 //!   the searcher will find the job, and when the last searcher finds one it wakes the next
 //!   worker if more are queued.
@@ -44,10 +45,12 @@ impl State {
         ((self.0 >> 32) & FIELD) as usize
     }
 
-    /// Workers on the sleeper list.
+    /// Workers counted as sleeping. Saturating: `unparked` passes `live` for a moment when a
+    /// shutdown's sweep counts a worker that a waker counted too, or one that had just left the
+    /// live count on keep-alive (the `pool` module docs, "Sleepers" and "Shutdown").
     #[inline]
     pub(crate) fn sleeping(self) -> usize {
-        self.live() - self.unparked()
+        self.live().saturating_sub(self.unparked())
     }
 
     #[inline]
@@ -86,5 +89,8 @@ mod tests {
         assert!(s.should_wake());
         assert!(!State(s.0 | SHUTDOWN).should_wake());
         assert!((MAX_THREADS as u64) < FIELD);
+        // A wake counted twice for a moment at shutdown: no sleeper, and no overflow.
+        let s = State(2 * LIVE_ONE + 3 * UNPARK_ONE + SHUTDOWN);
+        assert_eq!(s.sleeping(), 0);
     }
 }
