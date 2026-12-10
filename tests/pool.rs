@@ -48,7 +48,7 @@ fn threads_spawn_through_a_shared_reference() {
 }
 
 /// A thread that spawned and is still alive (its lane in its thread-local) does not keep the
-/// pool running: dropping the last handle elsewhere shuts it down.
+/// pool running: dropping the owner elsewhere shuts it down.
 #[test]
 fn a_live_spawning_thread_does_not_hold_the_shutdown() {
     use std::sync::{
@@ -80,7 +80,7 @@ fn a_live_spawning_thread_does_not_hold_the_shutdown() {
             gate.recv().unwrap();
         })
     };
-    // Then `pool` is the last handle.
+    // Then `pool`, the owner, is the last handle.
     dropped.recv().unwrap();
     drop(pool);
     let begin = Instant::now();
@@ -289,6 +289,56 @@ fn hook_panic_with_a_panicking_payload_keeps_the_worker() {
     let task = pool.spawn(|| 3);
     assert_eq!(within_5s(move || futures::executor::block_on(task).unwrap()), 3);
     assert!(within_5s(move || pool.shutdown_timeout(Duration::from_secs(5))));
+}
+
+/// Only the handle from `build` or `new` is the owner: a clone is not, nor is a clone of a clone.
+#[test]
+fn only_the_built_handle_is_the_owner() {
+    let built = GkThreadPool::builder().build().unwrap();
+    let new = GkThreadPool::new(1);
+    assert!(built.is_my_pool() && new.is_my_pool());
+    let clone = built.clone();
+    assert!(!clone.is_my_pool() && !clone.clone().is_my_pool());
+    assert!(built.is_my_pool(), "cloning does not give the ownership away");
+}
+
+/// While the owner is alive, a clone cannot shut the pool down: neither by its `shutdown_timeout`
+/// nor by its drop.
+#[test]
+fn a_clone_cannot_shut_the_pool_down() {
+    let owner = GkThreadPool::new(1);
+    let clone = owner.clone();
+    assert!(!clone.shutdown_timeout(Duration::from_secs(5)));
+    assert_eq!(futures::executor::block_on(clone.spawn(|| 1)).unwrap(), 1);
+    drop(clone);
+    assert_eq!(futures::executor::block_on(owner.spawn(|| 2)).unwrap(), 2);
+    assert_eq!(owner.stats().threads, 1);
+}
+
+/// The owner's drop shuts the pool down while clones are left: what they spawn is cancelled.
+#[test]
+fn the_owners_drop_shuts_the_pool_down() {
+    let owner = GkThreadPool::new(1);
+    let clone = owner.clone();
+    drop(owner);
+    assert!(futures::executor::block_on(clone.spawn(|| 1)).unwrap_err().is_cancelled());
+}
+
+/// Once the last handle is dropped the workers stop by themselves, whichever handle goes last.
+#[test]
+fn dropping_every_handle_stops_the_threads() {
+    for owner_first in [true, false] {
+        let (stopped_tx, stopped) = mpsc::channel();
+        let owner =
+            GkThreadPool::builder().core_threads(2).max_threads(2).on_thread_stop(move || stopped_tx.send(()).unwrap()).build().unwrap();
+        let clone = owner.clone();
+        let (first, last) = if owner_first { (owner, clone) } else { (clone, owner) };
+        drop(first);
+        drop(last);
+        for _ in 0..2 {
+            stopped.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|e| panic!("owner first: {owner_first}: {e}"));
+        }
+    }
 }
 
 /// A task spawned after shutdown began is cancelled, not run.

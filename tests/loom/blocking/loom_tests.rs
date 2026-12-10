@@ -3,7 +3,7 @@
 //! (no lost wake-up, no job stranded at shutdown).
 //!
 //! RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=2 CARGO_TARGET_DIR=target/loom \
-//!     cargo test --lib --release blocking::loom_tests
+//!     cargo test --release --test loom
 
 use std::{
     future::Future,
@@ -85,6 +85,7 @@ fn pool_with<J: Job>(core: usize, max: usize, keep_alive: Option<std::time::Dura
         stack_size: None,
         on_start: None,
         on_stop: None,
+        refused_starts: Default::default(),
     };
     Shared::start(RingQueue::new(2), config).unwrap()
 }

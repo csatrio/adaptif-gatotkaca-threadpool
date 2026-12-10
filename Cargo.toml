@@ -1,6 +1,6 @@
 [package]
 name = "adaptif-gatotkaca-threadpool"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 authors = ["PT Adaptif Sinergi Dinamis"]
@@ -24,7 +24,7 @@ crossbeam-utils = { version = "0.8", default-features = false }
 # Benchmarks (`benches/`): `cargo_bench_support` only; the default `rayon` feature would add threads.
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 futures = "0.3"
-# Used by the `blocking::loom_tests` models, compiled only with `--cfg loom`. `futures`: its
+# Used by the models in `tests/loom/`, compiled only with `--cfg loom`. `futures`: its
 # `block_on`, for the task models (adds no dependency).
 loom = { version = "0.7.2", features = ["futures"] }
 

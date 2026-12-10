@@ -13,6 +13,10 @@ Prepared for crates.io on the same date: license files and NOTICE, a README in t
 On 2026-12-10, user request: `GkThreadPool` became `Send + Sync`, with one queue lane per spawning thread
 (thread-local) instead of one per clone; `JoinError` became `Sync` and `JoinHandle` got `Debug`. Prepared as 0.2.0
 (the 0.1.0 guarantee "each handle runs its tasks in FIFO order" no longer holds for a handle moved between threads).
+0.2.0 is on crates.io (from `1e30329`).
+On 2026-12-11, user request: only the handle from `build`/`new` owns the pool (`is_my_pool()`); a clone cannot shut
+it down, by drop or by `shutdown_timeout`. The last handle's drop always leaves the pool shut down. Tests and the loom stand-ins moved to `tests/`; `src/` has no `cfg(loom)`,
+so a dependent's `--cfg loom` build compiles. Prepared as 0.3.0, user decision: it changes who can shut the pool down.
 Not published.
 
 ## Taking a request
@@ -30,6 +34,7 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
   doctests. Update it when the public API or the behaviour users see changes.
 - Design lives in the module doc comments: the wake and shutdown protocol in `src/blocking/pool.rs`, the queue
   invariants in `queue.rs`. Change them in the same change as the code they describe.
+- `CHANGELOG.md`: one entry per release.
 - No decision log yet. A decision that changes a rule below gets an edit to that rule, with its date.
 - Troubleshooting, from the symptom to the place to read first:
   - A task never runs, or a worker sleeps with work queued: `src/blocking/pool.rs` module docs (wake protocol), then
@@ -44,7 +49,8 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
   handle, its cells handed over by an atomic state word (tokio's join-waker protocol).
 - `src/blocking/mod.rs`: `GkThreadPool`, `GkPoolBuilder`, `GkPoolStats`, and the queue's
   `GkTask` wrapper. Public API changes start here. A thread's queue lane is a
-  `Producer` in the thread-local `LANES`, not part of the handle, which only counts as an owner (module docs).
+  `Producer` in the thread-local `LANES`, not part of the handle (module docs). Only the handle from `build` is the
+  owner (`is_root`).
 - `src/blocking/pool.rs`: workers, the wake, growth and shutdown protocol. It runs over any `JobQueue`.
 - `src/blocking/queue.rs`: the `JobQueue` trait and the ring queue (`RingQueue`): a growing ring per producer, in a
   lane table that grows in chunks.
@@ -53,16 +59,19 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
 - `src/blocking/idle.rs`: the packed state word (searching, unparked, live, shutdown).
 - `src/blocking/gk_arc.rs`: `GkArc`, the intrusive `u32` reference counter, and its macros. Public since 2026-12-09
   (re-exported from the root, see Rules item 1). The pool shares `Shared` through it.
-- `src/blocking/sync.rs`: std or loom primitives, chosen by `cfg(loom)`. Its loom `Parker` is the one mutex in the
-  repository, and it is not shipped. `Backoff` (crossbeam's, or a loom stand-in that yields) paces every wait for
+- `src/blocking/sync.rs`: the std primitives. `tests/loom/blocking/sync.rs` has the same names over loom's types; its
+  `Parker` is the one mutex in the repository, and it is not shipped. `Backoff` (crossbeam's, or a loom stand-in that yields) paces every wait for
   another thread: use it, not a bare spin loop.
-- `src/blocking/loom_tests.rs`: loom models, compiled only with `--cfg loom`.
+- `tests/loom/`: loom models, compiled only with `--cfg loom`. They build the files of `src/` by `#[path]` against
+  their own `sync` module. `pool_hooks.rs` is compiled as a child of `pool.rs`.
+- `tests/unit/`: unit tests of private items, each compiled as a child module of the file it tests (`#[path]`).
+  No test body or loom code goes in `src/`.
 - `tests/pool.rs`, `tests/gk_arc.rs`: integration tests of the public API only.
 - `benches/pool.rs`: criterion benchmarks of the public API; each case leans on one part of the synchronisation (its
   doc comment says which).
 - `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`: the license texts, and Tokio's notice (the wake protocol and ring
   queue are inspired by Tokio). Keep them with every copy of the code.
-- New queue: a file in `src/blocking/` that implements `JobQueue`, with `#[cfg(test)]` tests beside it.
+- New queue: a file in `src/blocking/` that implements `JobQueue`, with its tests in `tests/unit/`.
 
 ## Commands
 | Task | Command |
@@ -75,7 +84,7 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
 | Docs, broken links fail | `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` |
 | MSRV (Rust 1.88) | `cargo +1.88 test` |
 | Package check, no upload | `cargo publish --dry-run` (add `--allow-dirty` while uncommitted) |
-| Loom models: pool, queue, task, idle, sync, gk_arc | `RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=2 CARGO_TARGET_DIR=target/loom cargo test --lib --release blocking::loom_tests` |
+| Loom models: pool, queue, task, idle, sync, gk_arc | `RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=2 CARGO_TARGET_DIR=target/loom cargo test --release --test loom` |
 | Miri: queue, slots, task, gk_arc, and the pool's unit tests that start a pool | `MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" cargo +nightly miri test --lib -- blocking::queue blocking::gk_arc blocking::slots task:: blocking::tests::spawn_returns_the_output blocking::tests::panic_is_a_join_error blocking::tests::dropped_task` |
 | Miri, many seeds: the pool under miri's scheduling and weak memory | `MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-many-seeds=0..256" cargo +nightly miri test --lib -- elastic_pool_stress blocking::tests::spawn_returns blocking::tests::refused blocking::tests::panic_is` |
 | ThreadSanitizer (needs the nightly `rust-src` component) | `TSAN_OPTIONS="symbolize=0 halt_on_error=1" RUSTFLAGS="-Zsanitizer=thread" CARGO_TARGET_DIR=target/tsan cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --lib --tests` |
@@ -153,7 +162,7 @@ This file outranks every skill page.
    after that day's second correctness pass (a job stranded behind a parking non-searcher, and a `shutdown` waiter
    not woken by a late keep-alive leaver: both models failed before their fixes). 20 since the keep-alive models
    (`keep_alive_leave_races_*`): loom has no clock, so they run with a zero `keep_alive`, under which a worker asks
-   to leave once per park (`cfg!(loom)` in `park`). Every pool model ends with `assert_all_left`: the state word
+   to leave once per park (`HAS_CLOCK` in `park`). Every pool model ends with `assert_all_left`: the state word
    after `shutdown` is the shutdown bit alone, so a count taken or given back once too often fails the model. Model
    threads make one attempt and stop on `Busy` rather than retry: two threads spinning on `Busy` make loom explore
    unbounded schedules (it reports "maximum number of branches") without any real livelock.
@@ -187,7 +196,7 @@ This file outranks every skill page.
     The code is the project's own work: do not add attribution to any other project (user instruction, 2026-12-09).
 12. **No mutex in the shipped code.** No `Mutex`, `RwLock` or lock-like spin loop guards shared data: task, queue,
     sleepers, threads and the shutdown waiter all hand over with atomics (`task.rs`, `queue.rs`, `slots.rs`,
-    `pool.rs` module docs). The one mutex is loom's `Parker` stand-in in `sync.rs`, under `cfg(loom)`. A short wait
+    `pool.rs` module docs). The one mutex is loom's `Parker` stand-in in `tests/loom/blocking/sync.rs`. A short wait
     for another thread's two-step operation (a steal's claim, a ring's growth, a spawner storing a `JoinHandle`, a
     worker being started that waits for a leaving worker's slot) is allowed where the docs name it, paced by `Backoff`. Reason: user decision (2026-12-09), to remove all the mutexes for performance;
     measured with `benches/pool.rs`.

@@ -81,13 +81,34 @@ next thread that spawns.
 - A thread's first `spawn` on a pool gives that thread its own queue lane, kept in a thread-local
   and used by every handle of the pool on that thread. When the thread exits, the lane is
   released; the tasks it queued still run.
-- Shutdown starts when the last handle is dropped, or when `shutdown_timeout` is called. Running
-  tasks finish. Queued mandatory tasks run. Other queued tasks are cancelled, and so are tasks
+- Only the owner shuts the pool down (see "Ownership"): when it is dropped, or with its
+  `shutdown_timeout`. Running tasks finish. Queued mandatory tasks run. Other queued tasks are cancelled, and so are tasks
   spawned afterwards (unless a worker still on its way out takes one first). `shutdown_timeout` called from one of the pool's own threads does not wait,
   and returns `false`; called from another pool's thread, it waits.
 - A thread's lane does not keep the pool running. It keeps the pool's memory (its queue, and the
   thread hooks with what they captured) until that thread exits, or spawns on a pool it has not
   spawned on before. The thread that drops the last handle frees its own lane at once.
+
+### Ownership
+
+The handle that `new` or `build` returns owns the pool. A clone does not, and `is_my_pool()` tells
+them apart. A clone can spawn and read `stats()`, but cannot shut the pool down: while the owner is
+alive, dropping a clone does nothing to the pool, and a clone's `shutdown_timeout` does nothing and
+returns `false`. Once the last handle is dropped, the pool is always shut down, whatever the order
+of the drops. So share a pool by handing out clones. A `&GkThreadPool` or an `Arc` of the owner is still the
+owner.
+
+```rust
+use adaptif_gatotkaca_threadpool::GkThreadPool;
+
+let pool = GkThreadPool::new(2);
+let shared = pool.clone();
+assert!(pool.is_my_pool());
+assert!(!shared.is_my_pool());
+
+drop(shared); // The pool keeps running.
+assert_eq!(futures::executor::block_on(pool.spawn(|| 1)).unwrap(), 1);
+```
 
 ```rust
 use std::time::Duration;
@@ -153,16 +174,11 @@ None. The crate has no Cargo features.
 - The benchmarks (`benches/pool.rs`, run with `cargo bench --bench pool`) measure one machine; no
   numbers are quoted here.
 
-## Changes in 0.2.0
+## Changes in 0.3.0
 
-- `GkThreadPool` is `Send + Sync`. Each thread that spawns gets its own queue lane, kept in a
-  thread-local; a clone no longer creates a lane. Code that cloned the pool per thread keeps
-  working; it no longer needs to.
-- Tasks are FIFO per thread, not per handle: a handle moved between threads queues its tasks in
-  each thread's lane.
-- A thread that spawned keeps the pool's memory until it exits or spawns on another new pool (see
-  "Handles, spawning and shutdown"). It does not keep the pool running.
-- `JoinError` is `Sync`, and `JoinHandle` implements `Debug`.
+Only the owner (see "Ownership") can shut the pool down while other handles are left: dropping it now does so even with
+clones alive, and a clone's `shutdown_timeout` does nothing. Every release is listed in
+[CHANGELOG.md](https://github.com/csatrio/adaptif-gatotkaca-threadpool/blob/main/CHANGELOG.md).
 
 ## MSRV
 

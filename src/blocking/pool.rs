@@ -112,7 +112,7 @@ use super::{
     idle::{LIVE_ONE, SEARCH_ONE, SHUTDOWN, State, UNPARK_ONE},
     queue::{JobQueue, Pop},
     slots::{Bitmap, Slot},
-    sync::{AtomicPtr, AtomicU64, AtomicUsize, Backoff, Parker, Unparker, fence, thread},
+    sync::{AtomicPtr, AtomicU64, AtomicUsize, Backoff, HAS_CLOCK, Parker, Unparker, fence, set_worker_pool, thread, worker_pool},
 };
 
 /// A unit of work the pool runs. Dropping it without running it cancels it.
@@ -135,7 +135,7 @@ pub(crate) struct Config {
     pub(crate) on_start: Option<super::Hook>,
     pub(crate) on_stop: Option<super::Hook>,
     /// For the tests: how many of the next thread starts fail, as if the system refused them.
-    #[cfg(all(test, not(loom)))]
+    #[cfg(test)]
     pub(crate) refused_starts: std::sync::atomic::AtomicUsize,
 }
 
@@ -153,8 +153,9 @@ gk_arc_struct! {
         next_name: AtomicUsize,
         /// The thread waiting in `shutdown` for the last worker to leave: from `Arc::into_raw`.
         waiter: AtomicPtr<Unparker>,
-        /// Owners ([`PoolHandle`]s) alive; the last one to drop shuts the pool down. Producers
-        /// are not counted: a thread's lane must not keep the pool running.
+        /// Handles ([`PoolHandle`]s) alive; the last one to drop shuts the pool down, if the owning
+        /// `GkThreadPool` has not already. Producers are not counted: a thread's lane must not
+        /// keep the pool running.
         handles: AtomicUsize,
         config: Config,
         _job: PhantomData<fn(J)>,
@@ -187,13 +188,6 @@ impl Worker {
         self.rng = x;
         x as usize
     }
-}
-
-#[cfg(not(loom))]
-thread_local! {
-    /// On a worker thread, the address of its pool's `Shared` (0 elsewhere). Compared, never
-    /// dereferenced: `shutdown` waits for any pool but the caller's own.
-    static IN_WORKER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Run `f`, and keep its panic from the worker: the pool counts the worker, and producers rely
@@ -416,7 +410,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
         if let Some(size) = this.config.stack_size {
             builder = builder.stack_size(size);
         }
-        #[cfg(all(test, not(loom)))]
+        #[cfg(test)]
         let refused = {
             let left = &this.config.refused_starts;
             let mut n = left.load(SeqCst);
@@ -430,7 +424,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
                 }
             }
         };
-        #[cfg(not(all(test, not(loom))))]
+        #[cfg(not(test))]
         let refused = false;
         let shared = this.clone();
         let started = if refused {
@@ -455,20 +449,19 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
     }
 
     /// For the tests: the queue.
-    #[cfg(all(test, not(loom)))]
+    #[cfg(test)]
     pub(crate) fn queue(&self) -> &Q {
         &self.queue
     }
 
     /// For the tests: the next `n` thread starts fail.
-    #[cfg(all(test, not(loom)))]
+    #[cfg(test)]
     pub(crate) fn refuse_thread_starts(&self, n: usize) {
         self.config.refused_starts.store(n, SeqCst);
     }
 
     fn run_worker(this: GkArc<Self>, slot: usize, id: usize) {
-        #[cfg(not(loom))]
-        IN_WORKER.with(|w| w.set(std::ptr::from_ref::<Self>(&this).addr()));
+        set_worker_pool(std::ptr::from_ref::<Self>(&this).addr());
         run_hook(&this.config.on_start);
         // On every way out, a panic included: the slot is free (its last use), then `on_stop`.
         // The slot first: a worker being started may wait for it (`start_reserved`), and must not
@@ -645,10 +638,10 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
                     // A waker claimed us meanwhile: we were woken after all.
                     self.state.fetch_add(LIVE_ONE, SeqCst);
                 }
-                // Not now: ask again after another `keep_alive`, and sleep meanwhile. (loom has no
-                // clock: in the models, with a zero `keep_alive`, a worker asks once per park.)
-                keep_deadline =
-                    if cfg!(loom) { None } else { self.config.keep_alive.and_then(|k| now.checked_add(k.max(KEEP_ALIVE_RETRY_MIN))) };
+                // Not now: ask again after another `keep_alive`, and sleep meanwhile. Without a clock
+                // (`HAS_CLOCK`) a worker asks once per park.
+                let retry = self.config.keep_alive.filter(|_| HAS_CLOCK);
+                keep_deadline = retry.and_then(|k| now.checked_add(k.max(KEEP_ALIVE_RETRY_MIN)));
                 continue;
             }
             let timeout = keep_deadline.zip(now).map(|(d, now)| d.saturating_duration_since(now));
@@ -690,15 +683,6 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
     fn exit(&self, searching: bool) {
         let dec = LIVE_ONE + UNPARK_ONE + if searching { SEARCH_ONE } else { 0 };
         self.left(State(self.state.fetch_sub(dec, SeqCst)));
-    }
-
-    /// For the loom models (they run without keep-alive): the counts of a worker that left the
-    /// live count on keep-alive, was claimed meanwhile (module docs, "Shutdown"), takes its live
-    /// count back and leaves at the shutdown.
-    #[cfg(loom)]
-    pub(crate) fn model_late_leaver(&self) {
-        self.state.fetch_add(LIVE_ONE + UNPARK_ONE, SeqCst);
-        self.exit(false);
     }
 
     /// A live count was removed; `prev` is the state before. The last one to leave a shut-down
@@ -748,8 +732,8 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
     /// first, or if called from a worker (which cannot wait for itself).
     pub(crate) fn shutdown(&self, timeout: Option<Duration>) -> bool {
         self.begin_shutdown();
-        #[cfg(not(loom))]
-        if IN_WORKER.with(|w| w.get()) == std::ptr::from_ref(self).addr() {
+        // A worker waits for any pool but its own.
+        if worker_pool() == std::ptr::from_ref(self).addr() {
             return false;
         }
         // A timeout too large for an `Instant` waits as long as it takes.
@@ -816,8 +800,9 @@ fn drop_job<J>(job: J) {
 
 // ===== handles =====
 
-/// An owner of the pool. Cloning counts one more owner; when the last one drops, the pool shuts
-/// down (without waiting). It pushes nothing itself: jobs go through a [`Producer`].
+/// A handle of the pool. Cloning counts one more; when the last one drops, the pool shuts down
+/// (without waiting). The owning `GkThreadPool` shuts it down sooner, on its own drop. It pushes
+/// nothing itself: jobs go through a [`Producer`].
 pub(crate) struct PoolHandle<J: Job, Q: JobQueue<J>> {
     shared: GkArc<Shared<J, Q>>,
 }
@@ -827,7 +812,7 @@ impl<J: Job, Q: JobQueue<J>> PoolHandle<J, Q> {
         &self.shared
     }
 
-    /// Whether this is the only owner left (a hint: another thread may be dropping one).
+    /// Whether this is the only handle left (a hint: another thread may be dropping one).
     pub(crate) fn is_last(&self) -> bool {
         self.shared.handles.load(Relaxed) == 1
     }
@@ -835,13 +820,6 @@ impl<J: Job, Q: JobQueue<J>> PoolHandle<J, Q> {
     /// A producer with a new lane, for the calling thread.
     pub(crate) fn producer(&self) -> Producer<J, Q> {
         Producer { lane: self.shared.queue.register(), shared: self.shared.clone() }
-    }
-
-    /// For the loom models: one more worker, started idle (as growth starts one).
-    #[cfg(loom)]
-    pub(crate) fn model_start_worker(&self) {
-        assert!(self.shared.reserve_worker(|_| true));
-        assert!(Shared::start_reserved(&self.shared).unwrap());
     }
 }
 
@@ -860,7 +838,7 @@ impl<J: Job, Q: JobQueue<J>> Drop for PoolHandle<J, Q> {
     }
 }
 
-/// A lane of the queue and the pool it pushes to. It is not an owner: it keeps the pool's memory,
+/// A lane of the queue and the pool it pushes to. It is not a handle: it keeps the pool's memory,
 /// not the pool running. `!Sync` (the lane is), so one thread at a time pushes to the lane.
 /// Dropping it releases the lane; its queued jobs stay and are still taken.
 pub(crate) struct Producer<J: Job, Q: JobQueue<J>> {
@@ -882,10 +860,10 @@ impl<J: Job, Q: JobQueue<J>> Producer<J, Q> {
         ptr::eq(&*self.shared, &*handle.shared)
     }
 
-    /// Whether an owner of the pool is left. Once not, it never is again: nothing can push here
+    /// Whether a handle of the pool is left. Once not, it never is again: nothing can push here
     /// any more but this producer, and nothing can reach it.
     #[inline]
-    pub(crate) fn has_owner(&self) -> bool {
+    pub(crate) fn has_handle(&self) -> bool {
         self.shared.handles.load(Relaxed) != 0
     }
 }
@@ -896,3 +874,8 @@ impl<J: Job, Q: JobQueue<J>> Drop for Producer<J, Q> {
         self.shared.queue.release(&self.lane);
     }
 }
+
+// The loom models' way into the pool's private state.
+#[cfg(test)]
+#[path = "../../tests/loom/pool_hooks.rs"]
+mod loom_hooks;
