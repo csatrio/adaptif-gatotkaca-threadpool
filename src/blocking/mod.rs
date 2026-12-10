@@ -119,7 +119,7 @@ impl Job for GkTask {
 /// - **Wakes** follow tokio's protocol: a spawn costs the caller a `SeqCst` fence and one load of
 ///   the pool's state (it writes nothing the other handles share) and, only when no worker is
 ///   looking for work and one sleeps, one `futex` wake.
-/// - **Shutdown** begins when the last clone is dropped (or with
+/// - **Shutdown** begins when the last handle is dropped (or with
 ///   [`shutdown_timeout`](Self::shutdown_timeout)): running tasks finish, queued
 ///   [`spawn_mandatory`](Self::spawn_mandatory) tasks run, the other queued tasks are cancelled
 ///   (their handles resolve to a cancelled [`JoinError`](crate::JoinError)), and so are tasks

@@ -67,8 +67,8 @@ let pool = GkThreadPool::builder()
 ## Queue
 
 Each thread that spawns on a pool has its own ring, inspired by tokio's work-stealing run queue. A
-worker takes one task at a time, so a worker blocked in a long call holds no other task. The tasks
-of one thread run in FIFO order. A burst beyond the ring's capacity doubles it; a ring keeps the size
+worker takes one task at a time, so a worker blocked in a long call holds no other task. A thread's
+ring is FIFO. A burst beyond the ring's capacity doubles it; a ring keeps the size
 of its largest burst until the pool is dropped. A ring released by an exited thread is reused by the
 next thread that spawns.
 

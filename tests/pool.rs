@@ -82,33 +82,42 @@ fn a_live_spawning_thread_does_not_hold_the_shutdown() {
     spawner.join().unwrap();
 }
 
-/// `spawn` from another thread-local's destructor, while the thread's own are destroyed: the
-/// task still runs.
+/// `spawn` from another thread-local's destructor, in both orders of the thread's destructors:
+/// with its lane table still there, and with the table destroyed (the spawn then takes a lane for
+/// that task alone). The task runs either way. std does not fix the order, so the guard is set
+/// before and after the table's first use. The destructor sends through a channel: `block_on`
+/// needs a thread-local of its own, which may be gone by then.
 #[test]
 fn spawn_from_a_thread_local_destructor() {
     struct SpawnOnDrop(Option<(GkThreadPool, mpsc::Sender<u32>)>);
     impl Drop for SpawnOnDrop {
         fn drop(&mut self) {
             if let Some((pool, tx)) = self.0.take() {
-                let task = pool.spawn(|| 7);
-                tx.send(futures::executor::block_on(task).unwrap()).unwrap();
+                drop(pool.spawn(move || tx.send(7).unwrap()));
             }
         }
     }
     thread_local! {
         static GUARD: std::cell::RefCell<SpawnOnDrop> = const { std::cell::RefCell::new(SpawnOnDrop(None)) };
     }
-    let pool = GkThreadPool::new(1);
-    let (tx, rx) = mpsc::channel();
-    let spawner = pool.clone();
-    std::thread::spawn(move || {
-        // A lane first, so the thread's lane table is destroyed at its exit too.
-        futures::executor::block_on(spawner.spawn(|| ())).unwrap();
-        GUARD.with(|g| g.borrow_mut().0 = Some((spawner, tx)));
-    })
-    .join()
-    .unwrap();
-    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 7);
+    for guard_first in [false, true] {
+        let pool = GkThreadPool::new(1);
+        let (tx, rx) = mpsc::channel();
+        let spawner = pool.clone();
+        std::thread::spawn(move || {
+            let arm = |spawner, tx| GUARD.with(|g| g.borrow_mut().0 = Some((spawner, tx)));
+            if guard_first {
+                arm(spawner.clone(), tx.clone());
+            }
+            futures::executor::block_on(spawner.spawn(|| ())).unwrap();
+            if !guard_first {
+                arm(spawner, tx);
+            }
+        })
+        .join()
+        .unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 7, "guard first: {guard_first}");
+    }
 }
 
 /// A task spawns on its own pool from the worker thread, and awaits that task there.
