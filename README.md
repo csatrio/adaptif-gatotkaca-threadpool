@@ -98,6 +98,12 @@ returns `false`. Once the last handle is dropped, the pool is always shut down, 
 of the drops. So share a pool by handing out clones. A `&GkThreadPool` or an `Arc` of the owner is still the
 owner.
 
+A clone that needs to know whether the pool is shutting down checks two things:
+
+1. `is_my_pool()`: whether this handle owns the pool. Only the owner can shut it down.
+2. `is_shutdown()`: whether the shutdown has begun, for every handle. It is `true` once the owner has been dropped or
+   its `shutdown_timeout` has been called, and it stays `true`. A clone sees the real state: it is not always `false`.
+
 ```rust
 use adaptif_gatotkaca_threadpool::GkThreadPool;
 
@@ -105,9 +111,23 @@ let pool = GkThreadPool::new(2);
 let shared = pool.clone();
 assert!(pool.is_my_pool());
 assert!(!shared.is_my_pool());
+assert!(!shared.is_shutdown());
 
 drop(shared); // The pool keeps running.
+assert!(!pool.is_shutdown());
 assert_eq!(futures::executor::block_on(pool.spawn(|| 1)).unwrap(), 1);
+```
+
+```rust
+use std::time::Duration;
+
+use adaptif_gatotkaca_threadpool::GkThreadPool;
+
+let pool = GkThreadPool::new(1);
+let clone = pool.clone();
+assert!(pool.shutdown_timeout(Duration::from_secs(5)));
+assert!(clone.is_shutdown());
+assert!(!clone.shutdown_timeout(Duration::from_secs(5))); // A clone never shuts the pool down.
 ```
 
 ```rust

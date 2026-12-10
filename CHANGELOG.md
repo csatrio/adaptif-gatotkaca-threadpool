@@ -2,6 +2,13 @@
 
 Every release of `adaptif-gatotkaca-threadpool`. Versions are on [crates.io](https://crates.io/crates/adaptif-gatotkaca-threadpool).
 
+## 0.3.1 - 2026-12-11
+
+### Added
+
+- `GkThreadPool::is_shutdown()`: whether the shutdown has begun, for every handle. It is `true` once the owner has been
+  dropped or its `shutdown_timeout` has been called, and stays `true`.
+
 ## 0.3.0 - 2026-12-11
 
 **This release changes who can shut a pool down.** A `0.2` requirement does not pick it up. Check the two points under

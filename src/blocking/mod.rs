@@ -158,6 +158,14 @@ impl GkThreadPool {
         self.is_root
     }
 
+    /// Whether the pool has begun shutting down, as every handle sees it: the owner was dropped, or
+    /// its [`shutdown_timeout`](Self::shutdown_timeout) was called. Once `true`, it stays `true`.
+    /// Threads may still be finishing their tasks while it is `true`.
+    #[must_use]
+    pub fn is_shutdown(&self) -> bool {
+        self.handle.shared().is_shutdown()
+    }
+
     /// Queue `func` for a worker thread. Awaiting the returned handle yields `func`'s output, or a
     /// [`JoinError`](crate::JoinError): a panic in `func` (caught), or cancellation (the pool shut
     /// down before the task ran, and the task was not mandatory).

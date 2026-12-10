@@ -324,6 +324,28 @@ fn the_owners_drop_shuts_the_pool_down() {
     assert!(futures::executor::block_on(clone.spawn(|| 1)).unwrap_err().is_cancelled());
 }
 
+/// `is_shutdown` is false while the pool runs, and every handle sees it once the owner shut the pool
+/// down. A clone's `shutdown_timeout` still does nothing then.
+#[test]
+fn is_shutdown_is_seen_by_every_handle() {
+    let owner = GkThreadPool::new(1);
+    let clone = owner.clone();
+    assert!(!owner.is_shutdown() && !clone.is_shutdown());
+    assert!(owner.shutdown_timeout(Duration::from_secs(5)));
+    assert!(owner.is_shutdown() && clone.is_shutdown());
+    assert!(!clone.shutdown_timeout(Duration::from_secs(5)));
+}
+
+/// The owner's drop is a shutdown too, and a clone sees it.
+#[test]
+fn is_shutdown_after_the_owners_drop() {
+    let owner = GkThreadPool::new(1);
+    let clone = owner.clone();
+    assert!(!clone.is_shutdown());
+    drop(owner);
+    assert!(clone.is_shutdown());
+}
+
 /// Once the last handle is dropped the workers stop by themselves, whichever handle goes last.
 #[test]
 fn dropping_every_handle_stops_the_threads() {

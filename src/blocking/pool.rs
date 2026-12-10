@@ -706,6 +706,13 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
 
     // ===== shutdown =====
 
+    /// Whether the shutdown has begun. Read with `Acquire`: it pairs with the `SeqCst` update in
+    /// [`begin_shutdown`](Self::begin_shutdown), and the bit never clears.
+    #[inline]
+    pub(crate) fn is_shutdown(&self) -> bool {
+        State(self.state.load(Acquire)).is_shutdown()
+    }
+
     /// Flag the shutdown and wake every sleeper. `false` if it had begun already.
     pub(crate) fn begin_shutdown(&self) -> bool {
         if self.state.fetch_or(SHUTDOWN, SeqCst) & SHUTDOWN != 0 {
