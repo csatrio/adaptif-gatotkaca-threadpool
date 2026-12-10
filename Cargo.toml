@@ -1,10 +1,10 @@
 [package]
 name = "adaptif-gatotkaca-threadpool"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 authors = ["PT Adaptif Sinergi Dinamis"]
-description = "Blocking thread pool for synchronous work, with a per-handle lock-free ring queue. Standalone: no async runtime needed."
+description = "Blocking thread pool for synchronous work, with a lock-free ring queue per spawning thread. Standalone: no async runtime needed."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/csatrio/adaptif-gatotkaca-threadpool"

@@ -6,12 +6,14 @@ lock-free code (`src/task.rs`, `src/blocking/pool.rs`, `queue.rs`, `slots.rs`, `
 miri, not only by the unit tests, and it must not depend on any async runtime.
 
 Status (2026-12-09): initial set-up of the standalone crate. The MPMC queue and the `adaptif-gatotkaca-utils`
-dependency were removed the same day; `crossbeam-utils` replaces the latter. Not released, so breaking changes are
-free until the first release.
+dependency were removed the same day; `crossbeam-utils` replaces the latter.
 Prepared for crates.io on the same date: license files and NOTICE, a README in the layout of the
-`adaptif-gatotkaca-eventfd` crate, and `rust-version` 1.88. Not published.
+`adaptif-gatotkaca-eventfd` crate, and `rust-version` 1.88. 0.1.0 is on crates.io (published 2026-12-09, from
+`3d50452`): breaking changes now need a version bump (Rules, item 1).
 On 2026-12-10, user request: `GkThreadPool` became `Send + Sync`, with one queue lane per spawning thread
-(thread-local) instead of one per clone.
+(thread-local) instead of one per clone; `JoinError` became `Sync` and `JoinHandle` got `Debug`. Prepared as 0.2.0
+(the 0.1.0 guarantee "each handle runs its tasks in FIFO order" no longer holds for a handle moved between threads).
+Not published.
 
 ## Taking a request
 For every request, identify:
@@ -133,8 +135,8 @@ This file outranks every skill page.
 1. **The public API is five names, and the `GkArc` family**: `GkThreadPool`, `GkPoolBuilder`, `GkPoolStats`, `JoinHandle`,
    `JoinError`, and `GkArc`, `GkCount`, `Intrusive` with the macros `gk_arc!` and `gk_arc_struct!`. `GkArc` and its family
    were exported on 2026-12-09, user request: its `Arc`-like functions and the macros are public API, with docs and
-   a test in `tests/gk_arc.rs`. The crate is unreleased, so a rename or removal needs no version bump yet. After the first release it
-   is breaking: a version bump and a note in the README. A new public item needs docs (`missing_docs`). Reason:
+   a test in `tests/gk_arc.rs`. 0.1.0 was published on 2026-12-09, so a rename or
+   removal is breaking: a version bump and a note in the README. A new public item needs docs (`missing_docs`). Reason:
    standalone library, user decision (2026-12-09). `BlockingQueue` was removed on 2026-12-09, with the MPMC queue.
    `DefaultThreadPool` was renamed to `GkThreadPool` on 2026-12-09, user request. `BlockingPoolBuilder` and
    `BlockingPoolStats` were renamed to `GkPoolBuilder` and `GkPoolStats` on 2026-12-09, user request.

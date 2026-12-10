@@ -6,15 +6,25 @@ use std::{
     time::{Duration, Instant},
 };
 
-use adaptif_gatotkaca_threadpool::{GkThreadPool, JoinHandle};
+use adaptif_gatotkaca_threadpool::{GkPoolBuilder, GkPoolStats, GkThreadPool, JoinError, JoinHandle};
 
-fn assert_send<T: Send>() {}
-fn assert_send_sync<T: Send + Sync>() {}
+fn assert_send_sync<T: Send + Sync + std::fmt::Debug>() {}
+fn assert_error<T: std::error::Error + Send + Sync + 'static>() {}
 
+/// The auto traits and `Debug` of the public types, which no signature shows: a private field
+/// that removes one is a break. `JoinError` converts into `Box<dyn Error + Send + Sync>`.
 #[test]
-fn handles_and_pool_are_send() {
+fn public_types_are_send_sync_and_debug() {
     assert_send_sync::<GkThreadPool>();
-    assert_send::<JoinHandle<u32>>();
+    assert_send_sync::<GkPoolBuilder>();
+    assert_send_sync::<GkPoolStats>();
+    assert_send_sync::<JoinHandle<u32>>();
+    assert_send_sync::<JoinError>();
+    assert_error::<JoinError>();
+    fn assert_unpin<T: Unpin>() {}
+    assert_unpin::<JoinHandle<u32>>();
+    let _: Box<dyn std::error::Error + Send + Sync> =
+        Box::new(futures::executor::block_on(GkThreadPool::new(1).spawn(|| -> u32 { panic!("boom") })).unwrap_err());
 }
 
 /// Scoped threads spawn through one `&GkThreadPool`, without clones: every task runs once.

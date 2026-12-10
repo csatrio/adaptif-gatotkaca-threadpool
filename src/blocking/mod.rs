@@ -149,6 +149,9 @@ impl GkThreadPool {
     /// down before the task ran, and the task was not mandatory).
     ///
     /// A running closure is not interrupted by cancellation or [`shutdown_timeout`](Self::shutdown_timeout).
+    ///
+    /// # Panics
+    /// If the calling thread already has 2^30 tasks queued on this pool (its ring cannot grow).
     pub fn spawn<F, R>(&self, func: F) -> JoinHandle<R>
     where
         F: FnOnce() -> R + Send + 'static,
@@ -161,6 +164,9 @@ impl GkThreadPool {
     /// write): if the pool shuts down while the task is still queued, it runs instead of being
     /// cancelled. A task spawned after the shutdown began is cancelled, unless a worker still
     /// on its way out takes it first.
+    ///
+    /// # Panics
+    /// As [`spawn`](Self::spawn).
     pub fn spawn_mandatory<F, R>(&self, func: F) -> JoinHandle<R>
     where
         F: FnOnce() -> R + Send + 'static,

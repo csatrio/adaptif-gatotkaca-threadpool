@@ -204,7 +204,7 @@ impl<J> Ring<J> {
         // Before the freeze: a panic while frozen would leave the stealers at `Busy` for ever.
         // Only the producer stores `mask`.
         let capacity = self.mask.load(Relaxed) + 1;
-        assert!(capacity < RING_LIMIT, "more than {RING_LIMIT} tasks queued on one pool handle");
+        assert!(capacity < RING_LIMIT, "more than {RING_LIMIT} tasks queued by one thread on one pool");
         // Freeze. Wait until no stealer is copying a job out (`steal == real`; it takes a slot
         // read and a store), then set `steal` to `real + 1`: stealers read it as `Busy` and touch
         // no slot, and no claim can begin until we unfreeze.

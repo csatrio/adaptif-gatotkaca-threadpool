@@ -37,8 +37,18 @@ pub struct JoinError {
 
 enum Repr {
     Cancelled,
-    Panic(Box<dyn Any + Send + 'static>),
+    Panic(Payload),
 }
+
+/// A panic payload. It is only ever moved: nothing reads the value through a shared reference.
+struct Payload(Box<dyn Any + Send + 'static>);
+
+// SAFETY: `Sync` lets threads share `&Payload`, and nothing can reach the boxed value (which is
+// only `Send`) through one: the field is private to this module, and its one use moves the box
+// out of an owned `JoinError` (`into_panic`). The `&JoinError` methods (`is_panic`, `Debug`,
+// `Display`) look at the variant only. So `JoinError` is `Sync`, as callers' error types need
+// (`Box<dyn Error + Send + Sync>`).
+unsafe impl Sync for Payload {}
 
 impl JoinError {
     /// Whether the task never ran: the pool dropped it, at shutdown or after it began.
@@ -57,7 +67,7 @@ impl JoinError {
     /// If the task was cancelled rather than panicking.
     pub fn into_panic(self) -> Box<dyn Any + Send + 'static> {
         match self.repr {
-            Repr::Panic(payload) => payload,
+            Repr::Panic(Payload(payload)) => payload,
             Repr::Cancelled => panic!("`JoinError` is a cancellation, not a panic"),
         }
     }
@@ -89,6 +99,12 @@ impl std::error::Error for JoinError {}
 /// Polling it again after it returned `Ready` panics, as for any future.
 pub struct JoinHandle<R> {
     task: Option<Arc<dyn Joinable<R>>>,
+}
+
+impl<R> fmt::Debug for JoinHandle<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JoinHandle").field("completed", &self.task.is_none()).finish()
+    }
 }
 
 impl<R> Future for JoinHandle<R> {
@@ -212,7 +228,7 @@ where
         // SAFETY: only the one `RunHandle` touches `func`, and it is being consumed.
         let Some(func) = self.func.with_mut(|f| unsafe { (*f).take() }) else { return };
         // The panic is the task's output, so it must not unwind into the worker.
-        let output = catch_unwind(AssertUnwindSafe(func)).map_err(|payload| JoinError { repr: Repr::Panic(payload) });
+        let output = catch_unwind(AssertUnwindSafe(func)).map_err(|payload| JoinError { repr: Repr::Panic(Payload(payload)) });
         // SAFETY: the queue's side, once (the `RunHandle` is consumed).
         unsafe { self.complete(output) };
     }

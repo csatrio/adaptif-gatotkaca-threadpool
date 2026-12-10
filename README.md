@@ -116,6 +116,8 @@ assert!(pool.shutdown_timeout(Duration::from_secs(5)));
 - `JoinError::is_cancelled()` when the task never ran, because the pool shut down first.
 
 Dropping a `JoinHandle` detaches it: the task still runs, and its output is discarded.
+`JoinError` implements `std::error::Error + Send + Sync`, so `?` converts it into
+`Box<dyn Error + Send + Sync>` and similar error types.
 
 ## Shared values: `GkArc`
 
@@ -150,6 +152,17 @@ None. The crate has no Cargo features.
 - Tested on Linux x86_64 only.
 - The benchmarks (`benches/pool.rs`, run with `cargo bench --bench pool`) measure one machine; no
   numbers are quoted here.
+
+## Changes in 0.2.0
+
+- `GkThreadPool` is `Send + Sync`. Each thread that spawns gets its own queue lane, kept in a
+  thread-local; a clone no longer creates a lane. Code that cloned the pool per thread keeps
+  working; it no longer needs to.
+- Tasks are FIFO per thread, not per handle: a handle moved between threads queues its tasks in
+  each thread's lane.
+- A thread that spawned keeps the pool's memory until it exits or spawns on another new pool (see
+  "Handles, spawning and shutdown"). It does not keep the pool running.
+- `JoinError` is `Sync`, and `JoinHandle` implements `Debug`.
 
 ## MSRV
 
