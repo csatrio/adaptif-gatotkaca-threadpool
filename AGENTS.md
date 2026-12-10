@@ -1,7 +1,7 @@
 # AGENTS.md: adaptif-gatotkaca-threadpool
 
-A Rust library crate (no binary): the blocking thread pool of adaptif-gatotkaca, standalone. Each pool handle queues
-its tasks in its own growing ring, and no mutex is taken anywhere (Rules, item 12). Before you touch it: the
+A Rust library crate (no binary): the blocking thread pool of adaptif-gatotkaca, standalone. Each thread that spawns
+queues its tasks in its own growing ring, and no mutex is taken anywhere (Rules, item 12). Before you touch it: the
 lock-free code (`src/task.rs`, `src/blocking/pool.rs`, `queue.rs`, `slots.rs`, `idle.rs`) is checked by loom and
 miri, not only by the unit tests, and it must not depend on any async runtime.
 
@@ -10,6 +10,8 @@ dependency were removed the same day; `crossbeam-utils` replaces the latter. Not
 free until the first release.
 Prepared for crates.io on the same date: license files and NOTICE, a README in the layout of the
 `adaptif-gatotkaca-eventfd` crate, and `rust-version` 1.88. Not published.
+On 2026-12-10, user request: `GkThreadPool` became `Send + Sync`, with one queue lane per spawning thread
+(thread-local) instead of one per clone.
 
 ## Taking a request
 For every request, identify:
@@ -39,7 +41,8 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
 - `src/task.rs`: `JoinHandle`, `JoinError`, and the task: one allocation shared by the queue's `RunHandle` and the
   handle, its cells handed over by an atomic state word (tokio's join-waker protocol).
 - `src/blocking/mod.rs`: `GkThreadPool`, `GkPoolBuilder`, `GkPoolStats`, and the queue's
-  `GkTask` wrapper. Public API changes start here.
+  `GkTask` wrapper. Public API changes start here. A thread's queue lane is a
+  `Producer` in the thread-local `LANES`, not part of the handle, which only counts as an owner (module docs).
 - `src/blocking/pool.rs`: workers, the wake, growth and shutdown protocol. It runs over any `JobQueue`.
 - `src/blocking/queue.rs`: the `JobQueue` trait and the ring queue (`RingQueue`): a growing ring per producer, in a
   lane table that grows in chunks.

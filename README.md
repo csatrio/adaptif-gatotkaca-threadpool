@@ -13,7 +13,7 @@ Developed and maintained by **[PT Adaptif Sinergi Dinamis](https://adaptif.co.id
 the closure's output that any executor can await. The pool uses only `std` threads and atomics, plus
 `crossbeam-utils` for cache-line padding and backoff.
 
-Each pool handle queues its tasks in its own ring. No mutex is taken on any path: spawning, running,
+Each thread that spawns queues its tasks in its own ring. No mutex is taken on any path: spawning, running,
 waking, parking, growing and shutting down use atomics only.
 
 ## Quick start
@@ -56,7 +56,7 @@ let pool = GkThreadPool::builder()
 | `max_threads` | 512 | Most threads. Blocking work needs more threads than cores. |
 | `keep_alive` | 10 s | Idle time after which a thread beyond `core_threads` exits. `None`: never. |
 | `spin` | 0 | How long an idle thread looks for work before it parks. |
-| `queue_capacity` | 256 | Initial ring size per handle, rounded up to a power of two (2 to 65536). A full ring doubles. |
+| `queue_capacity` | 256 | Initial ring size per spawning thread, rounded up to a power of two (2 to 65536). A full ring doubles. |
 | `thread_name` | `gk-blocking` | Thread name prefix; threads are named `<prefix>-<n>`. |
 | `stack_size` | std default | Stack size of the threads. |
 | `on_thread_start`, `on_thread_stop` | none | Hooks run on each worker thread. A panic in a hook is caught. |
@@ -66,21 +66,28 @@ let pool = GkThreadPool::builder()
 
 ## Queue
 
-Each pool handle has its own ring, inspired by tokio's work-stealing run queue. A worker takes one
-task at a time, so a worker blocked in a long call holds no other task. Each handle runs its tasks in
-FIFO order. A burst beyond the ring's capacity doubles it; a ring keeps the size of its largest burst
-until the pool is dropped. Every handle gets its own ring, however many there are.
+Each thread that spawns on a pool has its own ring, inspired by tokio's work-stealing run queue. A
+worker takes one task at a time, so a worker blocked in a long call holds no other task. The tasks
+of one thread run in FIFO order. A burst beyond the ring's capacity doubles it; a ring keeps the size
+of its largest burst until the pool is dropped. A ring released by an exited thread is reused by the
+next thread that spawns.
 
 ## Handles, spawning and shutdown
 
 - `spawn(f)` queues `f` and returns a `JoinHandle<R>`. `spawn_mandatory(f)` does the same, but the
   task still runs if the pool shuts down while it is queued.
-- Each clone of a `GkThreadPool` is a separate producer with its own queue lane. Clone the pool
-  once per thread that spawns often. A pool is `Send` but not `Sync`.
-- Shutdown starts when the last clone is dropped, or when `shutdown_timeout` is called. Running
+- A `GkThreadPool` is `Send + Sync`. Share it by reference (scoped threads, an `Arc`), or clone
+  it: a clone is another handle to the same pool, not a new queue.
+- A thread's first `spawn` on a pool gives that thread its own queue lane, kept in a thread-local
+  and used by every handle of the pool on that thread. When the thread exits, the lane is
+  released; the tasks it queued still run.
+- Shutdown starts when the last handle is dropped, or when `shutdown_timeout` is called. Running
   tasks finish. Queued mandatory tasks run. Other queued tasks are cancelled, and so are tasks
   spawned afterwards (unless a worker still on its way out takes one first). `shutdown_timeout` called from one of the pool's own threads does not wait,
   and returns `false`; called from another pool's thread, it waits.
+- A thread's lane does not keep the pool running. It keeps the pool's memory (its queue, and the
+  thread hooks with what they captured) until that thread exits, or spawns on a pool it has not
+  spawned on before. The thread that drops the last handle frees its own lane at once.
 
 ```rust
 use std::time::Duration;
@@ -88,12 +95,14 @@ use std::time::Duration;
 use adaptif_gatotkaca_threadpool::GkThreadPool;
 
 let pool = GkThreadPool::new(2);
-let spawner = pool.clone();
-std::thread::spawn(move || {
-    let _ = spawner.spawn(|| println!("from another thread"));
-})
-.join()
-.unwrap();
+std::thread::scope(|s| {
+    for t in 0..4 {
+        let pool = &pool;
+        s.spawn(move || {
+            let _ = pool.spawn(move || println!("from thread {t}"));
+        });
+    }
+});
 
 assert!(pool.shutdown_timeout(Duration::from_secs(5)));
 ```

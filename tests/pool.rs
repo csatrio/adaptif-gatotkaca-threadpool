@@ -9,11 +9,115 @@ use std::{
 use adaptif_gatotkaca_threadpool::{GkThreadPool, JoinHandle};
 
 fn assert_send<T: Send>() {}
+fn assert_send_sync<T: Send + Sync>() {}
 
 #[test]
 fn handles_and_pool_are_send() {
-    assert_send::<GkThreadPool>();
+    assert_send_sync::<GkThreadPool>();
     assert_send::<JoinHandle<u32>>();
+}
+
+/// Scoped threads spawn through one `&GkThreadPool`, without clones: every task runs once.
+#[test]
+fn threads_spawn_through_a_shared_reference() {
+    let pool = GkThreadPool::builder().core_threads(2).max_threads(4).build().unwrap();
+    let total: u64 = std::thread::scope(|s| {
+        let spawners: Vec<_> = (0..4u64)
+            .map(|t| {
+                let pool = &pool;
+                s.spawn(move || {
+                    let handles: Vec<_> = (0..2_000u64).map(|i| pool.spawn(move || t * 10_000 + i)).collect();
+                    handles.into_iter().map(|h| futures::executor::block_on(h).unwrap()).sum::<u64>()
+                })
+            })
+            .collect();
+        spawners.into_iter().map(|s| s.join().unwrap()).sum()
+    });
+    let expected: u64 = (0..4u64).map(|t| (0..2_000u64).map(|i| t * 10_000 + i).sum::<u64>()).sum();
+    assert_eq!(total, expected);
+}
+
+/// A thread that spawned and is still alive (its lane in its thread-local) does not keep the
+/// pool running: dropping the last handle elsewhere shuts it down.
+#[test]
+fn a_live_spawning_thread_does_not_hold_the_shutdown() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    };
+
+    let stopped = Arc::new(AtomicUsize::new(0));
+    let pool = {
+        let stopped = stopped.clone();
+        GkThreadPool::builder()
+            .core_threads(2)
+            .max_threads(2)
+            .on_thread_stop(move || {
+                stopped.fetch_add(1, SeqCst);
+            })
+            .build()
+            .unwrap()
+    };
+    let (dropped_tx, dropped) = mpsc::channel::<()>();
+    let (release, gate) = mpsc::channel::<()>();
+    let spawner = {
+        let pool = pool.clone();
+        std::thread::spawn(move || {
+            futures::executor::block_on(pool.spawn(|| ())).unwrap();
+            drop(pool);
+            dropped_tx.send(()).unwrap();
+            // Alive, with its lane, until released.
+            gate.recv().unwrap();
+        })
+    };
+    // Then `pool` is the last handle.
+    dropped.recv().unwrap();
+    drop(pool);
+    let begin = Instant::now();
+    while stopped.load(SeqCst) < 2 {
+        assert!(begin.elapsed() < Duration::from_secs(5), "the workers did not stop");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    release.send(()).unwrap();
+    spawner.join().unwrap();
+}
+
+/// `spawn` from another thread-local's destructor, while the thread's own are destroyed: the
+/// task still runs.
+#[test]
+fn spawn_from_a_thread_local_destructor() {
+    struct SpawnOnDrop(Option<(GkThreadPool, mpsc::Sender<u32>)>);
+    impl Drop for SpawnOnDrop {
+        fn drop(&mut self) {
+            if let Some((pool, tx)) = self.0.take() {
+                let task = pool.spawn(|| 7);
+                tx.send(futures::executor::block_on(task).unwrap()).unwrap();
+            }
+        }
+    }
+    thread_local! {
+        static GUARD: std::cell::RefCell<SpawnOnDrop> = const { std::cell::RefCell::new(SpawnOnDrop(None)) };
+    }
+    let pool = GkThreadPool::new(1);
+    let (tx, rx) = mpsc::channel();
+    let spawner = pool.clone();
+    std::thread::spawn(move || {
+        // A lane first, so the thread's lane table is destroyed at its exit too.
+        futures::executor::block_on(spawner.spawn(|| ())).unwrap();
+        GUARD.with(|g| g.borrow_mut().0 = Some((spawner, tx)));
+    })
+    .join()
+    .unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 7);
+}
+
+/// A task spawns on its own pool from the worker thread, and awaits that task there.
+#[test]
+fn a_task_spawns_on_its_own_pool() {
+    let pool = GkThreadPool::builder().core_threads(1).max_threads(2).build().unwrap();
+    let inner_pool = pool.clone();
+    let outer = pool.spawn(move || futures::executor::block_on(inner_pool.spawn(|| 5)).unwrap() + 1);
+    assert_eq!(within_5s(move || futures::executor::block_on(outer).unwrap()), 6);
 }
 
 /// Two threads spawn through their own clones of one pool: every task runs once, with its output.

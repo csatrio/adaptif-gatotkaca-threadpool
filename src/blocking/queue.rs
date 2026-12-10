@@ -355,6 +355,12 @@ impl<J> RingQueue<J> {
         Self { chunks: [(); CHUNKS].map(|()| AtomicPtr::new(ptr::null_mut())), reserved: AtomicUsize::new(0), capacity }
     }
 
+    /// For the tests: lanes made so far (released ones included).
+    #[cfg(all(test, not(loom)))]
+    pub(crate) fn lanes(&self) -> usize {
+        self.reserved.load(Acquire)
+    }
+
     /// Lane `i`'s slot in the table, if its chunk exists.
     #[inline]
     fn lane(&self, i: usize) -> Option<&Lane<J>> {
@@ -408,7 +414,7 @@ impl<J: Send + 'static> JobQueue<J> for RingQueue<J> {
         // A new lane. Workers learn of it through the pool's fence after our first push.
         let i = self.reserved.fetch_add(1, Relaxed);
         let (k, offset) = locate(i);
-        assert!(k < CHUNKS, "too many pool handles");
+        assert!(k < CHUNKS, "too many threads spawning on one pool");
         let ring = Box::into_raw(Box::new(Ring::new(self.capacity)));
         // SAFETY: the chunk lives as long as the queue, and lane `i` was reserved by us alone.
         unsafe { (*self.chunk(k).add(offset)).store(ring, Release) };

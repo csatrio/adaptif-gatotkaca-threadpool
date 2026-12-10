@@ -224,7 +224,8 @@ fn no_lost_wakeup() {
         let (ran, canceled) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let done = Parker::new();
         let handle = pool(1);
-        handle.schedule(TestJob::new(&ran, &canceled, &done, false));
+        let lane = handle.producer();
+        lane.schedule(TestJob::new(&ran, &canceled, &done, false));
         while ran.load(SeqCst) == 0 {
             done.park(None);
         }
@@ -241,8 +242,9 @@ fn two_workers_two_jobs() {
         let (ran, canceled) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let done = Parker::new();
         let handle = pool(2);
-        handle.schedule(TestJob::new(&ran, &canceled, &done, false));
-        handle.schedule(TestJob::new(&ran, &canceled, &done, false));
+        let lane = handle.producer();
+        lane.schedule(TestJob::new(&ran, &canceled, &done, false));
+        lane.schedule(TestJob::new(&ran, &canceled, &done, false));
         while ran.load(SeqCst) < 2 {
             done.park(None);
         }
@@ -262,8 +264,9 @@ fn growth_races_shutdown() {
         let (ran, canceled) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let done = Parker::new();
         let handle = elastic_pool(1, 2);
-        handle.schedule(TestJob::new(&ran, &canceled, &done, true));
-        handle.schedule(TestJob::new(&ran, &canceled, &done, true));
+        let lane = handle.producer();
+        lane.schedule(TestJob::new(&ran, &canceled, &done, true));
+        lane.schedule(TestJob::new(&ran, &canceled, &done, true));
         assert!(handle.shared().shutdown(None));
         assert_all_left(&handle);
         // Mandatory jobs queued before the shutdown run.
@@ -308,16 +311,17 @@ fn parking_non_searcher_sees_the_job_left_behind() {
         let ran = Arc::new(AtomicUsize::new(0));
         let done = Parker::new();
         let handle = elastic_pool::<ChainJob>(2, 2);
+        let lane = handle.producer();
         // One worker runs this and is no longer a searcher.
-        handle.schedule(ChainJob { after: None, set: None, ran: ran.clone(), done: done.unparker() });
+        lane.schedule(ChainJob { after: None, set: None, ran: ran.clone(), done: done.unparker() });
         while ran.load(SeqCst) < 1 {
             done.park(None);
         }
         let flag = Arc::new(AtomicUsize::new(0));
         let blocked = Parker::new();
         let wake_blocked = blocked.unparker();
-        handle.schedule(ChainJob { after: Some((flag.clone(), blocked)), set: None, ran: ran.clone(), done: done.unparker() });
-        handle.schedule(ChainJob { after: None, set: Some((flag, wake_blocked)), ran: ran.clone(), done: done.unparker() });
+        lane.schedule(ChainJob { after: Some((flag.clone(), blocked)), set: None, ran: ran.clone(), done: done.unparker() });
+        lane.schedule(ChainJob { after: None, set: Some((flag, wake_blocked)), ran: ran.clone(), done: done.unparker() });
         while ran.load(SeqCst) < 3 {
             done.park(None);
         }
@@ -354,7 +358,8 @@ fn keep_alive_leave_races_push() {
         let (ran, canceled) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let done = Parker::new();
         let handle = keep_alive_pool();
-        handle.schedule(TestJob::new(&ran, &canceled, &done, false));
+        let lane = handle.producer();
+        lane.schedule(TestJob::new(&ran, &canceled, &done, false));
         while ran.load(SeqCst) == 0 {
             done.park(None);
         }
@@ -388,7 +393,7 @@ fn shutdown_races_push() {
             thread::spawn(move || {
                 // Nobody waits on this one: the outcome is checked after the shutdown.
                 let unused = Parker::new();
-                handle.schedule(TestJob::new(&ran, &canceled, &unused, true));
+                handle.producer().schedule(TestJob::new(&ran, &canceled, &unused, true));
             })
         };
         assert!(handle.shared().shutdown(None));
@@ -409,12 +414,13 @@ fn shutdown_keeps_earlier_mandatory_job() {
         // Nobody waits on these: the outcome is checked after the shutdown.
         let unused = Parker::new();
         let handle = pool(1);
-        handle.schedule(TestJob::new(&ran_m, &canceled_m, &unused, true));
+        let lane = handle.producer();
+        lane.schedule(TestJob::new(&ran_m, &canceled_m, &unused, true));
         let shutter = {
             let handle = handle.clone();
             thread::spawn(move || assert!(handle.shared().shutdown(None)))
         };
-        handle.schedule(TestJob::new(&ran_l, &canceled_l, &unused, false));
+        lane.schedule(TestJob::new(&ran_l, &canceled_l, &unused, false));
         shutter.join().unwrap();
         assert_all_left(&handle);
         assert_eq!((ran_m.load(SeqCst), canceled_m.load(SeqCst)), (1, 0));

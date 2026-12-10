@@ -1,10 +1,25 @@
 //! The blocking pool: [`GkThreadPool`], its [`GkPoolBuilder`], and the queue it runs on.
 //!
 //! [`GkThreadPool::spawn`] queues a closure for a worker thread and returns a
-//! [`JoinHandle`], a future for its output. Each clone of a pool is a producer with its own lane
-//! in the queue, so several threads can spawn without sharing a write path.
+//! [`JoinHandle`], a future for its output. Each thread that spawns pushes to its own lane in the
+//! queue, so several threads can spawn without sharing a write path.
+//!
+//! Lanes belong to threads, not to handles: a handle is `Sync` and may move, and two threads must
+//! never push to one lane. A thread's first `spawn` on a pool registers a [`Producer`] (a lane
+//! and a reference to the pool) in the thread-local [`LANES`]; every handle of that pool on the
+//! thread then uses it. A producer is not an owner of the pool: it keeps the pool's memory, not
+//! the pool running. It goes, releasing its lane (queued tasks still run), when:
+//! - the thread exits (the thread-local's destructor);
+//! - the thread drops the pool's last handle;
+//! - the thread registers a lane on another pool, and this pool has no handle left.
+//!
+//! A push runs inside a shared borrow of the table (no reference count on the hot path). It may
+//! run user code (a cancelled task's captures drop, its waker wakes) that spawns again on this
+//! thread: a shared borrow again, or, for a change of the table, a `try_borrow_mut` that finds it
+//! in use and does without (a one-off lane for that task, or no pruning). A producer is dropped
+//! only after the mutable borrow ends: its drop may free the pool, and run user code.
 
-use std::{fmt, io, sync::Arc, time::Duration};
+use std::{cell::RefCell, fmt, io, sync::Arc, time::Duration};
 
 use crate::task::{JoinHandle, RunHandle, new_task};
 
@@ -19,12 +34,26 @@ pub(crate) mod sync;
 
 pub use self::gk_arc::{GkArc, GkCount, Intrusive};
 use self::{
-    pool::{Config, Job, PoolHandle, Shared},
+    pool::{Config, Job, PoolHandle, Producer, Shared},
     queue::{MAX_RING, MIN_RING, RingQueue},
 };
 
 /// A worker thread's start or stop hook (see [`GkPoolBuilder::on_thread_start`]).
 pub(crate) type Hook = Arc<dyn Fn() + Send + Sync>;
+
+type GkProducer = Producer<GkTask, RingQueue<GkTask>>;
+type Lanes = RefCell<Vec<GkProducer>>;
+
+thread_local! {
+    /// This thread's producer on each pool it spawns on (module docs).
+    static LANES: Lanes = const { RefCell::new(Vec::new()) };
+}
+
+/// Take this thread's producers that `remove` selects out of the table, unless a push up the
+/// stack uses it. The caller drops them after the borrow ends (module docs).
+fn take_producers(lanes: &Lanes, remove: impl FnMut(&mut GkProducer) -> bool) -> Vec<GkProducer> {
+    lanes.try_borrow_mut().map(|mut table| table.extract_if(.., remove).collect()).unwrap_or_default()
+}
 
 /// One closure on its way to a worker. Dropping it unrun cancels its [`JoinHandle`].
 pub(crate) struct GkTask {
@@ -78,9 +107,10 @@ impl Job for GkTask {
 
 /// A thread pool for blocking work, with worker threads that grow and shrink on demand.
 ///
-/// - **Handles.** Each clone (`clone()`) is a separate producer with its own queue lane, so
-///   threads that spawn often should each hold a clone. A handle is `Send` but not `Sync`: move it
-///   to a thread, or clone it there.
+/// - **Handles.** A pool is `Send + Sync`: share it by reference (scoped threads, an `Arc`), or
+///   clone it (a clone is one more owner, a count increment). Each thread that spawns gets its own
+///   queue lane on its first `spawn`, shared by every handle of the pool on that thread, and
+///   released when the thread exits; its queued tasks still run.
 /// - **Elastic.** It starts `core_threads` workers and adds one whenever a worker picks up a task
 ///   while no other worker is idle, up to `max_threads`, so a task always finds a worker to wake.
 ///   Threads are started by pool threads, not by the spawning thread; only after the system
@@ -93,7 +123,8 @@ impl Job for GkTask {
 ///   [`shutdown_timeout`](Self::shutdown_timeout)): running tasks finish, queued
 ///   [`spawn_mandatory`](Self::spawn_mandatory) tasks run, the other queued tasks are cancelled
 ///   (their handles resolve to a cancelled [`JoinError`](crate::JoinError)), and so are tasks
-///   spawned afterwards.
+///   spawned afterwards. A thread's lane does not keep the pool running; it keeps the pool's
+///   memory until that thread exits or spawns on a new pool.
 pub struct GkThreadPool {
     handle: PoolHandle<GkTask, RingQueue<GkTask>>,
 }
@@ -144,8 +175,47 @@ impl GkThreadPool {
         R: Send + 'static,
     {
         let (task, handle) = new_task(func);
-        self.handle.schedule(GkTask { task: Some(task), mandatory });
+        self.schedule(GkTask { task: Some(task), mandatory });
         handle
+    }
+
+    /// Push `job` to this thread's lane on the pool, registered on the thread's first spawn.
+    #[inline]
+    fn schedule(&self, job: GkTask) {
+        let mut job = Some(job);
+        let _ = LANES.try_with(|lanes| {
+            if !self.push_to_thread_lane(lanes, &mut job) {
+                self.add_thread_lane(lanes);
+                self.push_to_thread_lane(lanes, &mut job);
+            }
+        });
+        // No lane: the thread's thread-locals are being destroyed, or a push up the stack uses
+        // the table. A lane for this task alone.
+        if let Some(job) = job {
+            self.handle.producer().schedule(job);
+        }
+    }
+
+    /// Push `job` (taking it) if this thread has a lane on the pool.
+    #[inline]
+    fn push_to_thread_lane(&self, lanes: &Lanes, job: &mut Option<GkTask>) -> bool {
+        let table = lanes.borrow();
+        let Some(producer) = table.iter().find(|p| p.is_for(&self.handle)) else { return false };
+        if let Some(job) = job.take() {
+            producer.schedule(job);
+        }
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn add_thread_lane(&self, lanes: &Lanes) {
+        // The lanes of pools without a handle: nothing spawns there again.
+        let dead = take_producers(lanes, |p| !p.has_owner());
+        if let Ok(mut table) = lanes.try_borrow_mut() {
+            table.push(self.handle.producer());
+        }
+        drop(dead);
     }
 
     /// Counts of threads and queued tasks.
@@ -167,9 +237,19 @@ impl GkThreadPool {
 }
 
 impl Clone for GkThreadPool {
-    /// Another handle to the same pool, with its own queue lane.
+    /// Another handle to the same pool. It spawns through the same lane on the same thread.
     fn clone(&self) -> Self {
         Self { handle: self.handle.clone() }
+    }
+}
+
+impl Drop for GkThreadPool {
+    fn drop(&mut self) {
+        // The last handle: this thread's lane goes now, with the pool's memory it keeps (other
+        // threads' lanes go at their exit or next new lane). A stale count only delays it.
+        if self.handle.is_last() {
+            drop(LANES.try_with(|lanes| take_producers(lanes, |p| p.is_for(&self.handle))));
+        }
     }
 }
 
@@ -273,7 +353,7 @@ impl GkPoolBuilder {
         self
     }
 
-    /// Tasks each handle's ring holds at first (default 256, rounded up to a power of two,
+    /// Tasks each spawning thread's ring holds at first (default 256, rounded up to a power of two,
     /// 2..=65536). A full ring doubles; it keeps the size of its largest burst.
     #[must_use]
     pub fn queue_capacity(mut self, n: usize) -> Self {
@@ -346,8 +426,93 @@ impl GkPoolBuilder {
 mod tests {
     use std::time::Duration;
 
-    use super::{GkTask, GkThreadPool};
+    use super::{GkTask, GkThreadPool, LANES};
     use crate::task::new_task;
+
+    fn lanes(pool: &GkThreadPool) -> usize {
+        pool.handle.shared().queue().lanes()
+    }
+
+    fn this_threads_lanes() -> usize {
+        LANES.with(|l| l.borrow().len())
+    }
+
+    /// Every handle of a pool spawns through the thread's one lane.
+    #[test]
+    fn handles_on_a_thread_share_its_lane() {
+        let pool = GkThreadPool::new(1);
+        let other = pool.clone();
+        futures::executor::block_on(pool.spawn(|| ())).unwrap();
+        futures::executor::block_on(other.spawn(|| ())).unwrap();
+        assert_eq!((lanes(&pool), this_threads_lanes()), (1, 1));
+    }
+
+    /// A thread that exits releases its lane, and the next thread reuses it.
+    #[test]
+    fn exited_threads_give_their_lanes_back() {
+        let pool = GkThreadPool::new(1);
+        for _ in 0..20 {
+            // `join`, not a scope: a scope may end before the thread's thread-locals are destroyed.
+            let pool = pool.clone();
+            std::thread::spawn(move || futures::executor::block_on(pool.spawn(|| ())).unwrap()).join().unwrap();
+        }
+        assert_eq!(lanes(&pool), 1);
+    }
+
+    /// Dropping the last handle takes this thread's lane on the pool with it.
+    #[test]
+    fn last_handle_drop_releases_this_threads_lane() {
+        let pool = GkThreadPool::new(1);
+        let other = pool.clone();
+        futures::executor::block_on(pool.spawn(|| ())).unwrap();
+        drop(pool);
+        assert_eq!(this_threads_lanes(), 1, "a handle is left");
+        drop(other);
+        assert_eq!(this_threads_lanes(), 0);
+    }
+
+    /// A lane whose pool lost its last handle on another thread goes when this thread registers
+    /// a lane on another pool.
+    #[test]
+    fn dead_lanes_go_with_the_next_new_lane() {
+        let first = GkThreadPool::new(1);
+        futures::executor::block_on(first.spawn(|| ())).unwrap();
+        std::thread::spawn(move || drop(first)).join().unwrap();
+        assert_eq!(this_threads_lanes(), 1);
+        let second = GkThreadPool::new(1);
+        futures::executor::block_on(second.spawn(|| ())).unwrap();
+        assert_eq!(this_threads_lanes(), 1);
+        assert!(LANES.with(|l| l.borrow()[0].is_for(&second.handle)));
+    }
+
+    /// A task cancelled by its own spawn (the pool shut down) drops a capture that spawns again
+    /// on this thread while the push holds the lane table: on the same pool (its lane, borrowed
+    /// again), and on a pool without a lane here (a one-off lane, the table being in use). No
+    /// double borrow; the first is cancelled, the second runs.
+    #[test]
+    fn spawn_from_a_cancelled_tasks_drop() {
+        struct SpawnOnDrop {
+            same: GkThreadPool,
+            other: GkThreadPool,
+            handles: std::sync::mpsc::Sender<crate::JoinHandle<u32>>,
+        }
+        impl Drop for SpawnOnDrop {
+            fn drop(&mut self) {
+                self.handles.send(self.same.spawn(|| 1)).unwrap();
+                self.handles.send(self.other.spawn(|| 2)).unwrap();
+            }
+        }
+        let pool = GkThreadPool::new(1);
+        let other = GkThreadPool::new(1);
+        assert!(pool.shutdown_timeout(Duration::from_secs(5)));
+        let (handles, rx) = std::sync::mpsc::channel();
+        let guard = SpawnOnDrop { same: pool.clone(), other: other.clone(), handles };
+        let outer = pool.spawn(move || drop(guard));
+        assert!(futures::executor::block_on(outer).unwrap_err().is_cancelled());
+        assert!(futures::executor::block_on(rx.recv().unwrap()).unwrap_err().is_cancelled());
+        assert_eq!(futures::executor::block_on(rx.recv().unwrap()).unwrap(), 2);
+        assert_eq!(this_threads_lanes(), 1, "no lane on `other` from inside the push");
+    }
 
     #[test]
     fn spawn_returns_the_output() {

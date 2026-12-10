@@ -5,7 +5,8 @@
 //! - A producer pushes, then issues a `SeqCst` fence and loads the state (relaxed). If nobody
 //!   searches and someone sleeps, it wakes a sleeper (see "Sleepers"), counting it as unparked
 //!   and searching. The producer writes nothing shared beyond its own lane unless it wakes someone,
-//!   so producers on different handles do not bounce the state word's cache line between them.
+//!   so producers on different threads do not bounce the state word's cache line between them.
+//!   (A producer is one thread's lane: see [`Producer`], and `GkThreadPool`'s thread-local table.)
 //! - A worker with nothing to do becomes a searcher (at most about half the workers search),
 //!   scans, and parks: it becomes claimable, then leaves the unparked (and searching) count. A
 //!   worker that parks while nobody searches (the last searcher, or one that did not become a
@@ -152,7 +153,8 @@ gk_arc_struct! {
         next_name: AtomicUsize,
         /// The thread waiting in `shutdown` for the last worker to leave: from `Arc::into_raw`.
         waiter: AtomicPtr<Unparker>,
-        /// Producer handles alive; the last one to drop shuts the pool down.
+        /// Owners ([`PoolHandle`]s) alive; the last one to drop shuts the pool down. Producers
+        /// are not counted: a thread's lane must not keep the pool running.
         handles: AtomicUsize,
         config: Config,
         _job: PhantomData<fn(J)>,
@@ -241,7 +243,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
                 return Err(e);
             }
         }
-        Ok(PoolHandle { shared, lane: std::cell::OnceCell::new() })
+        Ok(PoolHandle { shared })
     }
 
     #[inline]
@@ -450,6 +452,12 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
                 Err(e)
             }
         }
+    }
+
+    /// For the tests: the queue.
+    #[cfg(all(test, not(loom)))]
+    pub(crate) fn queue(&self) -> &Q {
+        &self.queue
     }
 
     /// For the tests: the next `n` thread starts fail.
@@ -806,28 +814,27 @@ fn drop_job<J>(job: J) {
     guarded(move || drop(job));
 }
 
-// ===== producer handle =====
+// ===== handles =====
 
-/// A producer's handle: pushes to its own lane (registered on first use). Cloning gives a new
-/// handle with its own lane. When the last handle drops, the pool shuts down (without waiting).
+/// An owner of the pool. Cloning counts one more owner; when the last one drops, the pool shuts
+/// down (without waiting). It pushes nothing itself: jobs go through a [`Producer`].
 pub(crate) struct PoolHandle<J: Job, Q: JobQueue<J>> {
-    // Dropped before `shared`: a lane may point into the queue.
-    lane: std::cell::OnceCell<Q::Lane>,
     shared: GkArc<Shared<J, Q>>,
 }
 
 impl<J: Job, Q: JobQueue<J>> PoolHandle<J, Q> {
-    #[inline]
-    pub(crate) fn schedule(&self, job: J) {
-        let shared = &*self.shared;
-        let lane = self.lane.get_or_init(|| shared.queue.register());
-        // Safety: the lane belongs to this handle, which is `!Sync`.
-        unsafe { shared.queue.push(lane, job) };
-        Shared::after_push(&self.shared, lane);
-    }
-
     pub(crate) fn shared(&self) -> &Shared<J, Q> {
         &self.shared
+    }
+
+    /// Whether this is the only owner left (a hint: another thread may be dropping one).
+    pub(crate) fn is_last(&self) -> bool {
+        self.shared.handles.load(Relaxed) == 1
+    }
+
+    /// A producer with a new lane, for the calling thread.
+    pub(crate) fn producer(&self) -> Producer<J, Q> {
+        Producer { lane: self.shared.queue.register(), shared: self.shared.clone() }
     }
 
     /// For the loom models: one more worker, started idle (as growth starts one).
@@ -841,17 +848,51 @@ impl<J: Job, Q: JobQueue<J>> PoolHandle<J, Q> {
 impl<J: Job, Q: JobQueue<J>> Clone for PoolHandle<J, Q> {
     fn clone(&self) -> Self {
         self.shared.handles.fetch_add(1, Relaxed);
-        Self { shared: self.shared.clone(), lane: std::cell::OnceCell::new() }
+        Self { shared: self.shared.clone() }
     }
 }
 
 impl<J: Job, Q: JobQueue<J>> Drop for PoolHandle<J, Q> {
     fn drop(&mut self) {
-        if let Some(lane) = self.lane.get() {
-            self.shared.queue.release(lane);
-        }
         if self.shared.handles.fetch_sub(1, AcqRel) == 1 {
             self.shared.begin_shutdown();
         }
+    }
+}
+
+/// A lane of the queue and the pool it pushes to. It is not an owner: it keeps the pool's memory,
+/// not the pool running. `!Sync` (the lane is), so one thread at a time pushes to the lane.
+/// Dropping it releases the lane; its queued jobs stay and are still taken.
+pub(crate) struct Producer<J: Job, Q: JobQueue<J>> {
+    lane: Q::Lane,
+    shared: GkArc<Shared<J, Q>>,
+}
+
+impl<J: Job, Q: JobQueue<J>> Producer<J, Q> {
+    #[inline]
+    pub(crate) fn schedule(&self, job: J) {
+        // Safety: the lane belongs to this producer, which is `!Sync`.
+        unsafe { self.shared.queue.push(&self.lane, job) };
+        Shared::after_push(&self.shared, &self.lane);
+    }
+
+    /// Whether this producer pushes to the pool of `handle`.
+    #[inline]
+    pub(crate) fn is_for(&self, handle: &PoolHandle<J, Q>) -> bool {
+        ptr::eq(&*self.shared, &*handle.shared)
+    }
+
+    /// Whether an owner of the pool is left. Once not, it never is again: nothing can push here
+    /// any more but this producer, and nothing can reach it.
+    #[inline]
+    pub(crate) fn has_owner(&self) -> bool {
+        self.shared.handles.load(Relaxed) != 0
+    }
+}
+
+impl<J: Job, Q: JobQueue<J>> Drop for Producer<J, Q> {
+    fn drop(&mut self) {
+        // Before `shared` drops: the lane points into the queue.
+        self.shared.queue.release(&self.lane);
     }
 }
