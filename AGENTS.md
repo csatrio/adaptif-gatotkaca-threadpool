@@ -18,6 +18,9 @@ On 2026-12-11, user request: only the handle from `build`/`new` owns the pool (`
 it down, by drop or by `shutdown_timeout`. The last handle's drop always leaves the pool shut down. Tests and the loom stand-ins moved to `tests/`; `src/` has no `cfg(loom)`,
 so a dependent's `--cfg loom` build compiles. Prepared as 0.3.0, user decision: it changes who can shut the pool down.
 Not published.
+On 2026-12-12, user request: `src/interface.rs` holds the `BlockingExecutor` trait (GAT handle, `Error`), so another
+engine such as tokio can stand in for the pool; the pool is behind the default feature `pool`, and without it only the
+interface compiles. Prepared as 0.4.0.
 
 ## Taking a request
 For every request, identify:
@@ -44,7 +47,9 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
 ## Layout
 - `Cargo.toml`: package, dependencies and the lint levels (`[lints]`). Lint levels are set here, not in code.
 - `rustfmt.toml`: formatter configuration.
-- `src/lib.rs`: crate root. Re-exports the public API and includes `README.md` as the crate docs.
+- `src/interface.rs`: `BlockingExecutor`, the engine-independent interface, and its impl for `GkThreadPool` (feature
+  `pool`). Always compiled; depends on nothing else in the crate.
+- `src/lib.rs`: crate root. Gates the pool modules on feature `pool`. Re-exports the public API and includes `README.md` as the crate docs.
 - `src/task.rs`: `JoinHandle`, `JoinError`, and the task: one allocation shared by the queue's `RunHandle` and the
   handle, its cells handed over by an atomic state word (tokio's join-waker protocol).
 - `src/blocking/mod.rs`: `GkThreadPool`, `GkPoolBuilder`, `GkPoolStats`, and the queue's
@@ -141,7 +146,7 @@ This file outranks every skill page.
 - `unsafe_op_in_unsafe_fn` is denied: an `unsafe fn` wraps each unsafe operation in its own `unsafe` block.
 
 ## Rules
-1. **The public API is five names, and the `GkArc` family**: `GkThreadPool`, `GkPoolBuilder`, `GkPoolStats`, `JoinHandle`,
+1. **The public API is five names, `BlockingExecutor` (2026-12-12, user request), and the `GkArc` family**: `GkThreadPool`, `GkPoolBuilder`, `GkPoolStats`, `JoinHandle`,
    `JoinError`, and `GkArc`, `GkCount`, `Intrusive` with the macros `gk_arc!` and `gk_arc_struct!`. `GkArc` and its family
    were exported on 2026-12-09, user request: its `Arc`-like functions and the macros are public API, with docs and
    a test in `tests/gk_arc.rs`. 0.1.0 was published on 2026-12-09, so a rename or

@@ -2,6 +2,24 @@
 
 Every release of `adaptif-gatotkaca-threadpool`. Versions are on [crates.io](https://crates.io/crates/adaptif-gatotkaca-threadpool).
 
+## 0.4.0 - 2026-12-12
+
+### Added
+
+- `BlockingExecutor`, in `src/interface.rs`: the interface of a blocking executor (`spawn`, `spawn_mandatory`,
+  `is_my_pool`, `is_shutdown`, with the handle and error types chosen by the implementation), so code can run over the
+  pool or over another engine such as tokio. `spawn_mandatory` defaults to `spawn`; the other methods are required.
+  `GkThreadPool` implements it, and so do `&T`, `Arc<T>` and `Box<T>` for any implementor, so a parameter of type
+  `impl BlockingExecutor` takes the pool by value, by reference or shared. Dispatch is static and every forwarder is
+  `#[inline]`; the trait is not object-safe (no `dyn BlockingExecutor`).
+- Cargo feature `pool`, on by default. With `default-features = false` the crate is the interface alone: no pool code and
+  no dependency.
+
+### Changed
+
+- `crossbeam-utils` is now optional, enabled by `pool`. With default features nothing changes. A dependent that sets
+  `default-features = false` and uses the pool must now enable `pool`.
+
 ## 0.3.1 - 2026-12-11
 
 ### Added

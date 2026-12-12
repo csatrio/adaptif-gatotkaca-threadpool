@@ -186,7 +186,30 @@ assert_eq!(other.name, "pool");
 
 ## Feature flags
 
-None. The crate has no Cargo features.
+- `pool` (default): the thread pool, `GkThreadPool` and the types around it. Build with `default-features = false` to
+  get the `BlockingExecutor` interface alone, with no dependency and no pool code.
+
+## Using another engine
+
+`BlockingExecutor` (in `src/interface.rs`) is the interface of a blocking executor: `spawn` and `spawn_mandatory`,
+each returning an engine-defined handle (`type Handle<R>`) that resolves to the output or an engine-defined
+`Error`. `GkThreadPool` implements it. An adapter over another engine, such as tokio's `spawn_blocking`, implements
+it with its own handle and error types. `spawn_mandatory` defaults to `spawn`; `is_my_pool` and `is_shutdown` are
+required. `&T`, `Arc<T>` and `Box<T>` implement it too, so an `impl BlockingExecutor` parameter takes the pool by
+value, by reference or shared. The trait is not object-safe: use generics, not `dyn`.
+
+```rust
+use adaptif_gatotkaca_threadpool::{BlockingExecutor, GkThreadPool};
+
+async fn double<E: BlockingExecutor>(executor: &E, n: u32) -> Option<u32> {
+    executor.spawn(move || n * 2).await.ok()
+}
+
+# futures::executor::block_on(async {
+let pool = GkThreadPool::new(2);
+assert_eq!(double(&pool, 21).await, Some(42));
+# });
+```
 
 ## Limitations
 
