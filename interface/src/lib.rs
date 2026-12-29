@@ -1,13 +1,14 @@
 //! The interface of a blocking executor, independent of the engine behind it.
 //!
 //! Code that needs to run blocking closures off the calling thread takes a [`BlockingExecutor`]
-//! instead of a pool type. [`GkThreadPool`](crate::GkThreadPool) implements it (feature `pool`,
-//! on by default); so can an adapter over another engine, such as tokio's `spawn_blocking`, with
-//! its own handle and error types. Build with `default-features = false` to get this interface
-//! alone, without the pool.
+//! instead of a pool type. A library that depends on this crate alone states that contract and
+//! compiles no pool: it has no dependency. The application picks the engine:
+//! [`adaptif-gatotkaca-threadpool`](https://crates.io/crates/adaptif-gatotkaca-threadpool)
+//! implements the trait for its `GkThreadPool`, and an adapter over another engine, such as tokio's
+//! `spawn_blocking`, implements it with its own handle and error types.
 //!
 //! ```
-//! use adaptif_gatotkaca_threadpool::BlockingExecutor;
+//! use adaptif_gatotkaca_threadpool_interface::BlockingExecutor;
 //!
 //! async fn checksum<E: BlockingExecutor>(executor: &E, data: Vec<u8>) -> Option<u32> {
 //!     let handle = executor.spawn(move || data.iter().map(|&b| u32::from(b)).sum());
@@ -18,16 +19,20 @@
 //! # Cost
 //!
 //! None beyond the engine's own. Dispatch is static (generics, no `dyn`), the handle is the
-//! engine's own type (no boxing), and every forwarding method is `#[inline]`: calling the pool
+//! engine's own type (no boxing), and every forwarding method is `#[inline]`: calling an engine
 //! through the trait compiles to the same code as calling it directly.
 
 use std::{future::Future, sync::Arc};
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
 
 /// An engine that runs blocking closures on threads of its own and hands back a future for each
 /// result.
 ///
 /// The handle and error types belong to the implementation, so an engine keeps its own (tokio's
-/// `JoinHandle` and `JoinError`, or this crate's). Generic code sees only that awaiting the handle
+/// `JoinHandle` and `JoinError`, or the GK pool's). Generic code sees only that awaiting the handle
 /// yields the closure's output or an error.
 ///
 /// The trait says nothing about the order tasks run in, how many threads there are, or what happens
@@ -173,39 +178,5 @@ impl<T: BlockingExecutor + ?Sized> BlockingExecutor for Box<T> {
     #[inline]
     fn is_shutdown(&self) -> bool {
         (**self).is_shutdown()
-    }
-}
-
-#[cfg(feature = "pool")]
-impl BlockingExecutor for crate::GkThreadPool {
-    type Error = crate::JoinError;
-    type Handle<R: Send + 'static> = crate::JoinHandle<R>;
-
-    #[inline]
-    fn spawn<F, R>(&self, func: F) -> crate::JoinHandle<R>
-    where
-        F: FnOnce() -> R + Send + 'static,
-        R: Send + 'static,
-    {
-        crate::GkThreadPool::spawn(self, func)
-    }
-
-    #[inline]
-    fn spawn_mandatory<F, R>(&self, func: F) -> crate::JoinHandle<R>
-    where
-        F: FnOnce() -> R + Send + 'static,
-        R: Send + 'static,
-    {
-        crate::GkThreadPool::spawn_mandatory(self, func)
-    }
-
-    #[inline]
-    fn is_my_pool(&self) -> bool {
-        crate::GkThreadPool::is_my_pool(self)
-    }
-
-    #[inline]
-    fn is_shutdown(&self) -> bool {
-        crate::GkThreadPool::is_shutdown(self)
     }
 }

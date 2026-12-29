@@ -1,0 +1,23 @@
+[package]
+name = "adaptif-gatotkaca-threadpool-interface"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+authors = ["PT Adaptif Sinergi Dinamis"]
+description = "The BlockingExecutor trait: the interface of a blocking thread pool, with no dependencies."
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/csatrio/adaptif-gatotkaca-threadpool"
+homepage = "https://adaptif.co.id/"
+documentation = "https://docs.rs/adaptif-gatotkaca-threadpool-interface"
+categories = ["concurrency"]
+keywords = ["thread-pool", "blocking", "spawn-blocking", "executor"]
+
+# No dependencies: that is the point of this crate.
+[dependencies]
+
+[dev-dependencies]
+futures = "0.3"
+
+[lints]
+workspace = true

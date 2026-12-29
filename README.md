@@ -184,19 +184,14 @@ assert_eq!(other.name, "pool");
 - Dropping the last handle drops the value. `GkArc::try_unwrap`, `into_inner`, `get_mut` and `make_mut` work as
   they do for `Arc`.
 
-## Feature flags
+## Using the interface alone
 
-- `pool` (default): the thread pool, `GkThreadPool` and the types around it. Build with `default-features = false` to
-  get the `BlockingExecutor` interface alone, with no dependency and no pool code.
-
-## Using another engine
-
-`BlockingExecutor` (in `src/interface.rs`) is the interface of a blocking executor: `spawn` and `spawn_mandatory`,
-each returning an engine-defined handle (`type Handle<R>`) that resolves to the output or an engine-defined
-`Error`. `GkThreadPool` implements it. An adapter over another engine, such as tokio's `spawn_blocking`, implements
-it with its own handle and error types. `spawn_mandatory` defaults to `spawn`; `is_my_pool` and `is_shutdown` are
-required. `&T`, `Arc<T>` and `Box<T>` implement it too, so an `impl BlockingExecutor` parameter takes the pool by
-value, by reference or shared. The trait is not object-safe: use generics, not `dyn`.
+`BlockingExecutor` lives in its own crate,
+[`adaptif-gatotkaca-threadpool-interface`](https://crates.io/crates/adaptif-gatotkaca-threadpool-interface), which has no
+dependency. A library that only needs the contract depends on that crate and takes `impl BlockingExecutor`; it compiles
+no pool. `GkThreadPool` implements the trait, and this crate re-exports it. An adapter over another engine, such as
+tokio's `spawn_blocking`, implements it with its own handle and error types. The trait is not object-safe: use generics,
+not `dyn`.
 
 ```rust
 use adaptif_gatotkaca_threadpool::{BlockingExecutor, GkThreadPool};
@@ -217,10 +212,10 @@ assert_eq!(double(&pool, 21).await, Some(42));
 - The benchmarks (`benches/pool.rs`, run with `cargo bench --bench pool`) measure one machine; no
   numbers are quoted here.
 
-## Changes in 0.3.0
+## Changes in 0.5.0
 
-Only the owner (see "Ownership") can shut the pool down while other handles are left: dropping it now does so even with
-clones alive, and a clone's `shutdown_timeout` does nothing. Every release is listed in
+The `pool` feature is gone: for the trait alone, depend on `adaptif-gatotkaca-threadpool-interface`. Since 0.3.0 only
+the owner (see "Ownership") can shut the pool down while other handles are left. Every release is listed in
 [CHANGELOG.md](https://github.com/csatrio/adaptif-gatotkaca-threadpool/blob/main/CHANGELOG.md).
 
 ## MSRV

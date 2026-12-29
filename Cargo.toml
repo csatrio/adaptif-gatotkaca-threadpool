@@ -1,6 +1,11 @@
+[workspace]
+members = ["interface"]
+# Both crates, so that `cargo build`, `test`, `clippy` and `doc` at the root cover them.
+default-members = [".", "interface"]
+
 [package]
 name = "adaptif-gatotkaca-threadpool"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.88"
 authors = ["PT Adaptif Sinergi Dinamis"]
@@ -16,15 +21,11 @@ keywords = ["thread-pool", "blocking", "lock-free", "spawn-blocking"]
 exclude = ["AGENTS.md", "CLAUDE.md", ".gitignore", "rustfmt.toml"]
 
 [dependencies]
+# The `BlockingExecutor` trait, which `GkThreadPool` implements and this crate re-exports.
+adaptif-gatotkaca-threadpool-interface = { version = "0.1.0", path = "interface" }
 # Cache-line padding for the pool's shared state and the ring's indices (`CachePadded`), and the wait backoff (`Backoff`).
 # Both are core-only: no default features, so the `std` modules of crossbeam-utils are not compiled in.
-crossbeam-utils = { version = "0.8", default-features = false, optional = true }
-
-[features]
-default = ["pool"]
-# The thread pool itself (`GkThreadPool`, `JoinHandle`, `GkArc`, ...). Without it the crate is the `BlockingExecutor`
-# interface alone, with no dependency.
-pool = ["dep:crossbeam-utils"]
+crossbeam-utils = { version = "0.8", default-features = false }
 
 [dev-dependencies]
 # Benchmarks (`benches/`): `cargo_bench_support` only; the default `rayon` feature would add threads.
@@ -34,16 +35,18 @@ futures = "0.3"
 # `block_on`, for the task models (adds no dependency).
 loom = { version = "0.7.2", features = ["futures"] }
 
-[lints.rust]
+[lints]
+workspace = true
+
+[workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 unsafe_op_in_unsafe_fn = "deny"
 missing_docs = "warn"
 
-[lints.clippy]
+[workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
 missing_safety_doc = "deny"
 
 [[bench]]
 name = "pool"
 harness = false
-required-features = ["pool"]

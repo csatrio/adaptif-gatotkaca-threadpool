@@ -1,6 +1,5 @@
 //! The public surface of the pool, end to end: many spawners, mandatory tasks at shutdown, and
 //! cancellation of what was queued when the pool shut down.
-#![cfg(feature = "pool")]
 
 use std::{
     sync::mpsc,

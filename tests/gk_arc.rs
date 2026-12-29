@@ -1,5 +1,4 @@
 //! `GkArc` through the public API only, as code outside the crate uses it.
-#![cfg(feature = "pool")]
 
 use std::sync::{
     Arc,

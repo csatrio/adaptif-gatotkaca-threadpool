@@ -1,6 +1,7 @@
 # AGENTS.md: adaptif-gatotkaca-threadpool
 
-A Rust library crate (no binary): the blocking thread pool of adaptif-gatotkaca, standalone. Each thread that spawns
+A Rust workspace of two library crates (no binary): the blocking thread pool of adaptif-gatotkaca, standalone (the root), and
+its `BlockingExecutor` interface (`interface/`). Each thread that spawns
 queues its tasks in its own growing ring, and no mutex is taken anywhere (Rules, item 12). Before you touch it: the
 lock-free code (`src/task.rs`, `src/blocking/pool.rs`, `queue.rs`, `slots.rs`, `idle.rs`) is checked by loom and
 miri, not only by the unit tests, and it must not depend on any async runtime.
@@ -20,7 +21,10 @@ so a dependent's `--cfg loom` build compiles. Prepared as 0.3.0, user decision: 
 Not published.
 On 2026-12-12, user request: `src/interface.rs` holds the `BlockingExecutor` trait (GAT handle, `Error`), so another
 engine such as tokio can stand in for the pool; the pool is behind the default feature `pool`, and without it only the
-interface compiles. Prepared as 0.4.0.
+interface compiles. 0.4.0 is on crates.io.
+On 2026-12-29, user request: the interface moved to its own crate, `adaptif-gatotkaca-threadpool-interface` (0.1.0,
+`interface/`), so a contract on the pool needs none of its dependencies; the `pool` feature went. Prepared as 0.5.0.
+Neither is published. Publish the interface first.
 
 ## Taking a request
 For every request, identify:
@@ -45,11 +49,13 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
   - A `JoinHandle` resolves cancelled: README, "Handles, spawning and shutdown".
 
 ## Layout
-- `Cargo.toml`: package, dependencies and the lint levels (`[lints]`). Lint levels are set here, not in code.
+- `Cargo.toml`: workspace, the pool package, dependencies and the lint levels of both crates (`[workspace.lints]`). Lint levels are set here, not in code.
 - `rustfmt.toml`: formatter configuration.
-- `src/interface.rs`: `BlockingExecutor`, the engine-independent interface, and its impl for `GkThreadPool` (feature
-  `pool`). Always compiled; depends on nothing else in the crate.
-- `src/lib.rs`: crate root. Gates the pool modules on feature `pool`. Re-exports the public API and includes `README.md` as the crate docs.
+- `interface/`: the crate `adaptif-gatotkaca-threadpool-interface`: `BlockingExecutor` and its impls for `&T`,
+  `Arc<T>`, `Box<T>` (`src/lib.rs`), its tests, README, changelog and license copies. No dependency, no re-export.
+- `src/executor.rs`: `BlockingExecutor` for `GkThreadPool`.
+- `src/lib.rs`: crate root. Re-exports the public API (with the interface's trait) and includes `README.md` as the
+  crate docs.
 - `src/task.rs`: `JoinHandle`, `JoinError`, and the task: one allocation shared by the queue's `RunHandle` and the
   handle, its cells handed over by an atomic state word (tokio's join-waker protocol).
 - `src/blocking/mod.rs`: `GkThreadPool`, `GkPoolBuilder`, `GkPoolStats`, and the queue's
@@ -88,7 +94,7 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
 | Test, the gate with the lint | `cargo test` |
 | Docs, broken links fail | `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` |
 | MSRV (Rust 1.88) | `cargo +1.88 test` |
-| Package check, no upload | `cargo publish --dry-run` (add `--allow-dirty` while uncommitted) |
+| Package check, no upload | `cargo publish --workspace --dry-run` (add `--allow-dirty` while uncommitted) |
 | Loom models: pool, queue, task, idle, sync, gk_arc | `RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=2 CARGO_TARGET_DIR=target/loom cargo test --release --test loom` |
 | Miri: queue, slots, task, gk_arc, and the pool's unit tests that start a pool | `MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" cargo +nightly miri test --lib -- blocking::queue blocking::gk_arc blocking::slots task:: blocking::tests::spawn_returns_the_output blocking::tests::panic_is_a_join_error blocking::tests::dropped_task` |
 | Miri, many seeds: the pool under miri's scheduling and weak memory | `MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-many-seeds=0..256" cargo +nightly miri test --lib -- elastic_pool_stress blocking::tests::spawn_returns blocking::tests::refused blocking::tests::panic_is` |
@@ -146,7 +152,8 @@ This file outranks every skill page.
 - `unsafe_op_in_unsafe_fn` is denied: an `unsafe fn` wraps each unsafe operation in its own `unsafe` block.
 
 ## Rules
-1. **The public API is five names, `BlockingExecutor` (2026-12-12, user request), and the `GkArc` family**: `GkThreadPool`, `GkPoolBuilder`, `GkPoolStats`, `JoinHandle`,
+1. **The public API is five names, `BlockingExecutor` (2026-12-12, user request; defined in `interface/` and
+   re-exported since 2026-12-29), and the `GkArc` family**: `GkThreadPool`, `GkPoolBuilder`, `GkPoolStats`, `JoinHandle`,
    `JoinError`, and `GkArc`, `GkCount`, `Intrusive` with the macros `gk_arc!` and `gk_arc_struct!`. `GkArc` and its family
    were exported on 2026-12-09, user request: its `Arc`-like functions and the macros are public API, with docs and
    a test in `tests/gk_arc.rs`. 0.1.0 was published on 2026-12-09, so a rename or
@@ -156,7 +163,8 @@ This file outranks every skill page.
    `BlockingPoolStats` were renamed to `GkPoolBuilder` and `GkPoolStats` on 2026-12-09, user request.
 2. **No async runtime dependency.** The library depends on no async runtime crate. `futures`, `loom` and
    `criterion` are dev-dependencies, for the tests, doctests, loom models and benchmarks only. Reason: the crate must
-   stand alone, user decision (2026-12-09). `loom` moved from a `cfg(loom)` dependency to a dev-dependency on
+   stand alone, user decision (2026-12-09). The interface crate has no dependency and re-exports nothing (user request,
+   2026-12-29); a breaking change to its trait breaks every contract written on it. `loom` moved from a `cfg(loom)` dependency to a dev-dependency on
    2026-12-09, user decision; its `futures` feature (no extra dependency) gives the task models `block_on`.
    `criterion` (only `cargo_bench_support`: its default `rayon` would add threads to the measurements) came on
    2026-12-09, user decision.
