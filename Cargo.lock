@@ -24,9 +24,6 @@ dependencies = [
 [[package]]
 name = "adaptif-gatotkaca-threadpool-interface"
 version = "0.1.0"
-dependencies = [
- "futures",
-]
 
 [[package]]
 name = "aho-corasick"

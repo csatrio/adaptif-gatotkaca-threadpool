@@ -16,8 +16,5 @@ keywords = ["thread-pool", "blocking", "spawn-blocking", "executor"]
 # No dependencies: that is the point of this crate.
 [dependencies]
 
-[dev-dependencies]
-futures = "0.3"
-
 [lints]
 workspace = true

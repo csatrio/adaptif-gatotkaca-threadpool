@@ -24,10 +24,6 @@
 
 use std::{future::Future, sync::Arc};
 
-#[cfg(doctest)]
-#[doc = include_str!("../README.md")]
-struct ReadmeDoctests;
-
 /// An engine that runs blocking closures on threads of its own and hands back a future for each
 /// result.
 ///

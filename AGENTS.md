@@ -56,7 +56,8 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
 - `Cargo.toml`: workspace, the pool package, dependencies and the lint levels of all the crates (`[workspace.lints]`). Lint levels are set here, not in code.
 - `rustfmt.toml`: formatter configuration.
 - `interface/`: the crate `adaptif-gatotkaca-threadpool-interface`: `BlockingExecutor` and its impls for `&T`,
-  `Arc<T>`, `Box<T>` (`src/lib.rs`), its tests, README, changelog and license copies. No dependency, no re-export.
+  `Arc<T>`, `Box<T>`, all in `src/lib.rs`, with README, changelog and license copies. No dependency, no re-export, and no
+  tests of its own (user request, 2026-12-29): they are in the pool's `tests/interface.rs`.
 - `arc/`: the crate `adaptif-gatotkaca-arc`: `GkArc` (`src/gk_arc.rs`, `u32` count), `GkArc64`
   (`src/gk_arc_64.rs`, `u64` count) and their macros, with unit, integration and loom tests, README, changelog and
   license copies. No dependency. The two source files are the same code over two widths: change both together. The
