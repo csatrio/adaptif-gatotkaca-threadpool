@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering::SeqCst},
 };
 
-use adaptif_gatotkaca_threadpool::{GkArc, GkCount, Intrusive, gk_arc, gk_arc_struct};
+use adaptif_gatotkaca_arc::{GkArc, GkCount, Intrusive, gk_arc, gk_arc_struct};
 
 gk_arc_struct! {
     #[derive(Clone)]

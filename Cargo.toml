@@ -1,7 +1,7 @@
 [workspace]
-members = ["interface"]
-# Both crates, so that `cargo build`, `test`, `clippy` and `doc` at the root cover them.
-default-members = [".", "interface"]
+members = ["arc", "interface"]
+# All the crates, so that `cargo build`, `test`, `clippy` and `doc` at the root cover them.
+default-members = [".", "arc", "interface"]
 
 [package]
 name = "adaptif-gatotkaca-threadpool"
@@ -18,10 +18,13 @@ documentation = "https://docs.rs/adaptif-gatotkaca-threadpool"
 categories = ["concurrency"]
 keywords = ["thread-pool", "blocking", "lock-free", "spawn-blocking"]
 # Working notes for this repository, not part of the crate.
-exclude = ["AGENTS.md", "CLAUDE.md", ".gitignore", "rustfmt.toml"]
+# The loom models build files of `arc/` by path, so they run from the repository only.
+exclude = ["AGENTS.md", "CLAUDE.md", ".gitignore", "rustfmt.toml", "tests/loom/"]
 
 [dependencies]
-# The `BlockingExecutor` trait, which `GkThreadPool` implements and this crate re-exports.
+# `GkArc`, which holds the pool's shared state.
+adaptif-gatotkaca-arc = { version = "0.1.0", path = "arc" }
+# The `BlockingExecutor` trait, which `GkThreadPool` implements.
 adaptif-gatotkaca-threadpool-interface = { version = "0.1.0", path = "interface" }
 # Cache-line padding for the pool's shared state and the ring's indices (`CachePadded`), and the wait backoff (`Backoff`).
 # Both are core-only: no default features, so the `std` modules of crossbeam-utils are not compiled in.

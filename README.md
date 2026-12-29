@@ -160,41 +160,18 @@ Dropping a `JoinHandle` detaches it: the task still runs, and its output is disc
 `JoinError` implements `std::error::Error + Send + Sync`, so `?` converts it into
 `Box<dyn Error + Send + Sync>` and similar error types.
 
-## Shared values: `GkArc`
+## The `BlockingExecutor` interface
 
-`GkArc<T>` is an `Arc` that keeps its `u32` owner count inside the value, so a handle is one pointer and
-the allocation holds the count. It has no weak pointers. Declare the struct with `gk_arc_struct!`, which adds the
-count and implements `Intrusive`, and create a handle with `gk_arc!`:
-
-```rust
-use adaptif_gatotkaca_threadpool::{GkArc, gk_arc, gk_arc_struct};
-
-gk_arc_struct! {
-    struct Config { name: String }
-}
-
-let shared = gk_arc!(Config { name: "pool".to_string() });
-let other = shared.clone();
-assert_eq!(GkArc::strong_count(&other), 2);
-assert_eq!(other.name, "pool");
-```
-
-- Declare the struct in the crate that calls `gk_arc!`: the count field is `pub(crate)`.
-- `Intrusive` can also be implemented by hand, as an `unsafe` impl that follows its `# Safety` section.
-- Dropping the last handle drops the value. `GkArc::try_unwrap`, `into_inner`, `get_mut` and `make_mut` work as
-  they do for `Arc`.
-
-## Using the interface alone
-
-`BlockingExecutor` lives in its own crate,
+`GkThreadPool` implements `BlockingExecutor`, the trait of its own crate,
 [`adaptif-gatotkaca-threadpool-interface`](https://crates.io/crates/adaptif-gatotkaca-threadpool-interface), which has no
 dependency. A library that only needs the contract depends on that crate and takes `impl BlockingExecutor`; it compiles
-no pool. `GkThreadPool` implements the trait, and this crate re-exports it. An adapter over another engine, such as
-tokio's `spawn_blocking`, implements it with its own handle and error types. The trait is not object-safe: use generics,
-not `dyn`.
+no pool. To name the trait, add that crate to your manifest: this crate does not re-export it. An adapter over another
+engine, such as tokio's `spawn_blocking`, implements it with its own handle and error types. The trait is not
+object-safe: use generics, not `dyn`.
 
 ```rust
-use adaptif_gatotkaca_threadpool::{BlockingExecutor, GkThreadPool};
+use adaptif_gatotkaca_threadpool::GkThreadPool;
+use adaptif_gatotkaca_threadpool_interface::BlockingExecutor;
 
 async fn double<E: BlockingExecutor>(executor: &E, n: u32) -> Option<u32> {
     executor.spawn(move || n * 2).await.ok()
@@ -214,9 +191,10 @@ assert_eq!(double(&pool, 21).await, Some(42));
 
 ## Changes in 0.5.0
 
-The `pool` feature is gone: for the trait alone, depend on `adaptif-gatotkaca-threadpool-interface`. Since 0.3.0 only
-the owner (see "Ownership") can shut the pool down while other handles are left. Every release is listed in
-[CHANGELOG.md](https://github.com/csatrio/adaptif-gatotkaca-threadpool/blob/main/CHANGELOG.md).
+Each crate exports only what it defines. Import `BlockingExecutor` from `adaptif-gatotkaca-threadpool-interface`, and
+`GkArc` and its family from [`adaptif-gatotkaca-arc`](https://crates.io/crates/adaptif-gatotkaca-arc). The `pool`
+feature is gone. Since 0.3.0 only the owner (see "Ownership") can shut the pool down while other handles are left. Every
+release is listed in [CHANGELOG.md](https://github.com/csatrio/adaptif-gatotkaca-threadpool/blob/main/CHANGELOG.md).
 
 ## MSRV
 

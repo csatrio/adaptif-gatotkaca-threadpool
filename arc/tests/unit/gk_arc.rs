@@ -1,4 +1,4 @@
-//! Unit tests of `src/blocking/gk_arc.rs`, compiled as its child module, so they reach its private items.
+//! Unit tests of `src/gk_arc.rs`, compiled as its child module, so they reach its private items.
 #![cfg(not(loom))]
 
 use std::{

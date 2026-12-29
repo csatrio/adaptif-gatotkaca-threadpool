@@ -4,13 +4,19 @@ Every release of `adaptif-gatotkaca-threadpool`. Versions are on [crates.io](htt
 
 ## 0.5.0 - 2026-12-29
 
+**Breaking.** The crate is split in three, and each crate exports only what it defines.
+
 ### Changed
 
-- `BlockingExecutor` moved to its own crate, `adaptif-gatotkaca-threadpool-interface` 0.1.0, which has no dependency.
-  This crate depends on it and re-exports the trait, so `adaptif_gatotkaca_threadpool::BlockingExecutor` still works.
+- `BlockingExecutor` moved to `adaptif-gatotkaca-threadpool-interface` 0.1.0, which has no dependency.
+  `GkThreadPool` still implements it.
+- `GkArc` and its family moved to `adaptif-gatotkaca-arc` 0.1.0, which also adds a 64-bit count.
 
 ### Removed
 
+- The re-export of `BlockingExecutor`. Depend on `adaptif-gatotkaca-threadpool-interface` and import it from there.
+- The re-exports of `GkArc`, `GkCount`, `Intrusive`, `gk_arc!` and `gk_arc_struct!`. Depend on `adaptif-gatotkaca-arc`
+  and import them from there.
 - The cargo feature `pool`: the pool is always compiled. Remove `features = ["pool"]` from your manifest. If you used
   `default-features = false` to get the trait alone, depend on `adaptif-gatotkaca-threadpool-interface` instead.
 

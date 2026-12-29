@@ -2,7 +2,8 @@
 
 use std::{sync::Arc, time::Duration};
 
-use adaptif_gatotkaca_threadpool::{BlockingExecutor, GkThreadPool, JoinError};
+use adaptif_gatotkaca_threadpool::{GkThreadPool, JoinError};
+use adaptif_gatotkaca_threadpool_interface::BlockingExecutor;
 
 async fn double<E: BlockingExecutor>(executor: &E, n: u32) -> Option<u32> {
     executor.spawn(move || n * 2).await.ok()
@@ -15,12 +16,6 @@ async fn run(executor: impl BlockingExecutor) -> Option<u32> {
 fn state(executor: impl BlockingExecutor) -> (bool, bool) {
     (executor.is_my_pool(), executor.is_shutdown())
 }
-
-// The re-export is the interface crate's trait, not a second one.
-const _: fn() = || {
-    fn takes<E: adaptif_gatotkaca_threadpool_interface::BlockingExecutor>() {}
-    takes::<GkThreadPool>();
-};
 
 #[test]
 fn the_pool_implements_the_interface() {

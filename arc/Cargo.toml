@@ -1,0 +1,25 @@
+[package]
+name = "adaptif-gatotkaca-arc"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+authors = ["PT Adaptif Sinergi Dinamis"]
+description = "Intrusive reference-counted pointers with a 32-bit or 64-bit count inside the value, and no weak pointers."
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/csatrio/adaptif-gatotkaca-threadpool"
+homepage = "https://adaptif.co.id/"
+documentation = "https://docs.rs/adaptif-gatotkaca-arc"
+categories = ["memory-management", "concurrency"]
+keywords = ["arc", "intrusive", "reference-counting"]
+# The loom models and their stand-ins run from the repository only.
+exclude = ["tests/loom/"]
+
+[dependencies]
+
+[dev-dependencies]
+# Used by the models in `tests/loom/`, compiled only with `--cfg loom`.
+loom = "0.7.2"
+
+[lints]
+workspace = true

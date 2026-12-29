@@ -23,14 +23,16 @@ use std::{cell::RefCell, fmt, io, sync::Arc, time::Duration};
 
 use crate::task::{JoinHandle, RunHandle, new_task};
 
-mod gk_arc;
+/// `GkArc` under the path the pool's modules name. The loom models put the arc crate's source file here instead.
+mod gk_arc {
+    pub(crate) use adaptif_gatotkaca_arc::{GkArc, gk_arc, gk_arc_struct};
+}
 mod idle;
 mod pool;
 mod queue;
 mod slots;
 pub(crate) mod sync;
 
-pub use self::gk_arc::{GkArc, GkCount, Intrusive};
 use self::{
     pool::{Config, Job, PoolHandle, Producer, Shared},
     queue::{MAX_RING, MIN_RING, RingQueue},

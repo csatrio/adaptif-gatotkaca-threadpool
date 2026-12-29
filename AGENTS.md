@@ -1,9 +1,9 @@
 # AGENTS.md: adaptif-gatotkaca-threadpool
 
-A Rust workspace of two library crates (no binary): the blocking thread pool of adaptif-gatotkaca, standalone (the root), and
-its `BlockingExecutor` interface (`interface/`). Each thread that spawns
+A Rust workspace of three library crates (no binary): the blocking thread pool of adaptif-gatotkaca, standalone (the root),
+its `BlockingExecutor` interface (`interface/`) and the intrusive `GkArc` counters (`arc/`). Each thread that spawns
 queues its tasks in its own growing ring, and no mutex is taken anywhere (Rules, item 12). Before you touch it: the
-lock-free code (`src/task.rs`, `src/blocking/pool.rs`, `queue.rs`, `slots.rs`, `idle.rs`) is checked by loom and
+lock-free code (`arc/src/`, `src/task.rs`, `src/blocking/pool.rs`, `queue.rs`, `slots.rs`, `idle.rs`) is checked by loom and
 miri, not only by the unit tests, and it must not depend on any async runtime.
 
 Status (2026-12-09): initial set-up of the standalone crate. The MPMC queue and the `adaptif-gatotkaca-utils`
@@ -24,7 +24,11 @@ engine such as tokio can stand in for the pool; the pool is behind the default f
 interface compiles. 0.4.0 is on crates.io.
 On 2026-12-29, user request: the interface moved to its own crate, `adaptif-gatotkaca-threadpool-interface` (0.1.0,
 `interface/`), so a contract on the pool needs none of its dependencies; the `pool` feature went. Prepared as 0.5.0.
-Neither is published. Publish the interface first.
+The same day, user request: `GkArc` moved to `adaptif-gatotkaca-arc` (0.1.0, `arc/`), with a 64-bit count added
+(`gk_arc_64.rs`). Publish `arc` and `interface` before the pool.
+The same day, user decision: breaking changes are fine here; isolate the crates so users download only what they
+need. The pool re-exports nothing from the other two.
+Released from tag `v0.5.0` (pool 0.5.0, arc 0.1.0, interface 0.1.0); check crates.io for what is published.
 
 ## Taking a request
 For every request, identify:
@@ -49,13 +53,16 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
   - A `JoinHandle` resolves cancelled: README, "Handles, spawning and shutdown".
 
 ## Layout
-- `Cargo.toml`: workspace, the pool package, dependencies and the lint levels of both crates (`[workspace.lints]`). Lint levels are set here, not in code.
+- `Cargo.toml`: workspace, the pool package, dependencies and the lint levels of all the crates (`[workspace.lints]`). Lint levels are set here, not in code.
 - `rustfmt.toml`: formatter configuration.
 - `interface/`: the crate `adaptif-gatotkaca-threadpool-interface`: `BlockingExecutor` and its impls for `&T`,
   `Arc<T>`, `Box<T>` (`src/lib.rs`), its tests, README, changelog and license copies. No dependency, no re-export.
+- `arc/`: the crate `adaptif-gatotkaca-arc`: `GkArc` (`src/gk_arc.rs`, `u32` count), `GkArc64`
+  (`src/gk_arc_64.rs`, `u64` count) and their macros, with unit, integration and loom tests, README, changelog and
+  license copies. No dependency. The two source files are the same code over two widths: change both together. The
+  pool shares `Shared` through `GkArc`.
 - `src/executor.rs`: `BlockingExecutor` for `GkThreadPool`.
-- `src/lib.rs`: crate root. Re-exports the public API (with the interface's trait) and includes `README.md` as the
-  crate docs.
+- `src/lib.rs`: crate root. Exports the pool's public API and includes `README.md` as the crate docs.
 - `src/task.rs`: `JoinHandle`, `JoinError`, and the task: one allocation shared by the queue's `RunHandle` and the
   handle, its cells handed over by an atomic state word (tokio's join-waker protocol).
 - `src/blocking/mod.rs`: `GkThreadPool`, `GkPoolBuilder`, `GkPoolStats`, and the queue's
@@ -68,16 +75,14 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
 - `src/blocking/slots.rs`: the worker slot table and its bitmaps (slots in use, claimable sleepers), and each slot's
   `JoinHandle` cell.
 - `src/blocking/idle.rs`: the packed state word (searching, unparked, live, shutdown).
-- `src/blocking/gk_arc.rs`: `GkArc`, the intrusive `u32` reference counter, and its macros. Public since 2026-12-09
-  (re-exported from the root, see Rules item 1). The pool shares `Shared` through it.
 - `src/blocking/sync.rs`: the std primitives. `tests/loom/blocking/sync.rs` has the same names over loom's types; its
   `Parker` is the one mutex in the repository, and it is not shipped. `Backoff` (crossbeam's, or a loom stand-in that yields) paces every wait for
   another thread: use it, not a bare spin loop.
 - `tests/loom/`: loom models, compiled only with `--cfg loom`. They build the files of `src/` by `#[path]` against
-  their own `sync` module. `pool_hooks.rs` is compiled as a child of `pool.rs`.
+  their own `sync` module (the pool's models build `arc/src/gk_arc.rs` too). `pool_hooks.rs` is compiled as a child of `pool.rs`.
 - `tests/unit/`: unit tests of private items, each compiled as a child module of the file it tests (`#[path]`).
   No test body or loom code goes in `src/`.
-- `tests/pool.rs`, `tests/gk_arc.rs`: integration tests of the public API only.
+- `tests/pool.rs`, `tests/interface.rs`: integration tests of the public API only.
 - `benches/pool.rs`: criterion benchmarks of the public API; each case leans on one part of the synchronisation (its
   doc comment says which).
 - `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`: the license texts, and Tokio's notice (the wake protocol and ring
@@ -95,8 +100,9 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
 | Docs, broken links fail | `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` |
 | MSRV (Rust 1.88) | `cargo +1.88 test` |
 | Package check, no upload | `cargo publish --workspace --dry-run` (add `--allow-dirty` while uncommitted) |
-| Loom models: pool, queue, task, idle, sync, gk_arc | `RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=2 CARGO_TARGET_DIR=target/loom cargo test --release --test loom` |
-| Miri: queue, slots, task, gk_arc, and the pool's unit tests that start a pool | `MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" cargo +nightly miri test --lib -- blocking::queue blocking::gk_arc blocking::slots task:: blocking::tests::spawn_returns_the_output blocking::tests::panic_is_a_join_error blocking::tests::dropped_task` |
+| Loom models: pool, queue, task, idle, sync; gk_arc and gk_arc_64 | `RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=2 CARGO_TARGET_DIR=target/loom cargo test --release --test loom` |
+| Miri: the counts | `MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" cargo +nightly miri test -p adaptif-gatotkaca-arc --lib` |
+| Miri: queue, slots, task, and the pool's unit tests that start a pool | `MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" cargo +nightly miri test --lib -- blocking::queue blocking::slots task:: blocking::tests::spawn_returns_the_output blocking::tests::panic_is_a_join_error blocking::tests::dropped_task` |
 | Miri, many seeds: the pool under miri's scheduling and weak memory | `MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-many-seeds=0..256" cargo +nightly miri test --lib -- elastic_pool_stress blocking::tests::spawn_returns blocking::tests::refused blocking::tests::panic_is` |
 | ThreadSanitizer (needs the nightly `rust-src` component) | `TSAN_OPTIONS="symbolize=0 halt_on_error=1" RUSTFLAGS="-Zsanitizer=thread" CARGO_TARGET_DIR=target/tsan cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --lib --tests` |
 | Benchmarks | `cargo bench --bench pool` (`-- --save-baseline <name>` on one revision, `-- --baseline <name>` on the other) |
@@ -120,7 +126,7 @@ both read):
   `rust/silent-failure-hunter.md`; `general/pr-test-analyzer.md` + `rust/pr-test-analyzer.md`;
   `general/code-simplifier.md` + `rust/code-simplifier.md`.
 - **A design or plan**: `general/architecture-critic.md`.
-- **`unsafe`** (`queue.rs`, `task.rs`, `gk_arc.rs`): `rust/unsafe/unsafe-auditor.md`, and `rust/unsafe/miri-tests.md` for
+- **`unsafe`** (`queue.rs`, `task.rs`, `arc/src/`): `rust/unsafe/unsafe-auditor.md`, and `rust/unsafe/miri-tests.md` for
   its tests.
 - **Atomics and the wake protocol** (`pool.rs`, `idle.rs`, `queue.rs`): `general/concurrency/shared-state-reviewer.md` +
   `rust/concurrency/lock-free-reviewer.md`; the loom models: `rust/concurrency/loom-models.md`.
@@ -152,15 +158,16 @@ This file outranks every skill page.
 - `unsafe_op_in_unsafe_fn` is denied: an `unsafe fn` wraps each unsafe operation in its own `unsafe` block.
 
 ## Rules
-1. **The public API is five names, `BlockingExecutor` (2026-12-12, user request; defined in `interface/` and
-   re-exported since 2026-12-29), and the `GkArc` family**: `GkThreadPool`, `GkPoolBuilder`, `GkPoolStats`, `JoinHandle`,
-   `JoinError`, and `GkArc`, `GkCount`, `Intrusive` with the macros `gk_arc!` and `gk_arc_struct!`. `GkArc` and its family
-   were exported on 2026-12-09, user request: its `Arc`-like functions and the macros are public API, with docs and
-   a test in `tests/gk_arc.rs`. 0.1.0 was published on 2026-12-09, so a rename or
-   removal is breaking: a version bump and a note in the README. A new public item needs docs (`missing_docs`). Reason:
-   standalone library, user decision (2026-12-09). `BlockingQueue` was removed on 2026-12-09, with the MPMC queue.
-   `DefaultThreadPool` was renamed to `GkThreadPool` on 2026-12-09, user request. `BlockingPoolBuilder` and
-   `BlockingPoolStats` were renamed to `GkPoolBuilder` and `GkPoolStats` on 2026-12-09, user request.
+1. **Each crate exports only what it defines** (user decision, 2026-12-29): no crate of this workspace re-exports
+   another's items. The pool's public API is five names: `GkThreadPool`, `GkPoolBuilder`, `GkPoolStats`, `JoinHandle`
+   and `JoinError`. The interface crate's is `BlockingExecutor` (2026-12-12, user request). The arc crate's is `GkArc`,
+   `GkCount`, `Intrusive`, `gk_arc!`, `gk_arc_struct!` (public since 2026-12-09, user request: its `Arc`-like functions
+   and the macros, with docs and a test in `arc/tests/gk_arc.rs`) and their 64-bit counterparts. 0.1.0 was published on
+   2026-12-09, so a rename or removal is breaking: a version bump and a note in the README. A new public item needs docs
+   (`missing_docs`). Reason: standalone libraries, user decision (2026-12-09). `BlockingQueue` was removed on
+   2026-12-09, with the MPMC queue. `DefaultThreadPool` was renamed to `GkThreadPool` on 2026-12-09, user request.
+   `BlockingPoolBuilder` and `BlockingPoolStats` were renamed to `GkPoolBuilder` and `GkPoolStats` on 2026-12-09, user
+   request.
 2. **No async runtime dependency.** The library depends on no async runtime crate. `futures`, `loom` and
    `criterion` are dev-dependencies, for the tests, doctests, loom models and benchmarks only. Reason: the crate must
    stand alone, user decision (2026-12-09). The interface crate has no dependency and re-exports nothing (user request,
@@ -185,7 +192,7 @@ This file outranks every skill page.
 5. **Miri runs with strict provenance.** Since 2026-12-09 nothing in the crate round-trips pointers through exposed
    provenance: the MPMC queue and its `adaptif-gatotkaca-utils` Treiber stack were removed. The miri command passes
    under `-Zmiri-strict-provenance`. Keep it passing: a new pointer round-trip must not rely on exposed provenance.
-6. **`crossbeam-utils` is the only utility dependency.** `crossbeam-utils = { version = "0.8", default-features = false }`
+6. **`crossbeam-utils` is the only third-party utility dependency** (the arc and interface crates are this workspace's). `crossbeam-utils = { version = "0.8", default-features = false }`
    provides `CachePadded` for `pool.rs` and `queue.rs`, and `Backoff` (through `sync.rs`) for the waits (user decision,
    2026-12-09). The default features are off since 2026-12-09, user request: both items are core-only, so no `std`
    feature is enabled. Only these two items may be used from it. A version change is an upgrade task

@@ -1,8 +1,8 @@
 //! [`GkArc`], an intrusive reference-counted pointer: [`Arc`](std::sync::Arc) with one `u32`
 //! count that lives inside the value, and no weak pointers.
 //!
-//! Declare the type with [`gk_arc_struct!`], which adds the count, and create it with
-//! [`gk_arc!`]. Dispatch is static: no trait object is involved. The public example is on
+//! Declare the type with [`gk_arc_struct!`](crate::gk_arc_struct!), which adds the count, and create it with
+//! [`gk_arc!`](crate::gk_arc!). Dispatch is static: no trait object is involved. The public example is on
 //! [`GkArc`].
 //!
 //! Invariants:
@@ -30,7 +30,7 @@ use super::sync::AtomicU32;
 /// the count from wrapping while other threads are between their increment and the abort.
 const MAX_REFS: u32 = i32::MAX as u32;
 
-/// The intrusive count of a [`GkArc`] value, added to a struct by [`gk_arc_struct!`].
+/// The intrusive count of a [`GkArc`] value, added to a struct by [`gk_arc_struct!`](crate::gk_arc_struct!).
 ///
 /// It takes no part in the value it is in: all counts compare equal and hash to nothing, and a
 /// clone is a new count of 1. So the struct around it can derive those traits.
@@ -87,7 +87,7 @@ impl Hash for GkCount {
     fn hash<H: Hasher>(&self, _: &mut H) {}
 }
 
-/// A type that carries its own reference count. Implemented by [`gk_arc_struct!`].
+/// A type that carries its own reference count. Implemented by [`gk_arc_struct!`](crate::gk_arc_struct!).
 ///
 /// # Safety
 /// `gk_count` must return the same [`GkCount`] on every call, one stored inline in `self` as a
@@ -101,11 +101,11 @@ pub unsafe trait Intrusive {
 ///
 /// As with `Arc`, the functions take no `self`, so they do not hide the methods of `T`. Declare
 /// the struct with [`gk_arc_struct!`](crate::gk_arc_struct) and create the handle with
-/// [`gk_arc!`](crate::gk_arc). The struct must be declared in the crate that calls `gk_arc!`,
+/// [`gk_arc!`](crate::gk_arc!). The struct must be declared in the crate that calls `gk_arc!`,
 /// because the count field is `pub(crate)`.
 ///
 /// ```
-/// use adaptif_gatotkaca_threadpool::{GkArc, gk_arc, gk_arc_struct};
+/// use adaptif_gatotkaca_arc::{GkArc, gk_arc, gk_arc_struct};
 ///
 /// gk_arc_struct! {
 ///     struct Node { id: u32 }
@@ -129,7 +129,7 @@ unsafe impl<T: Intrusive + Send + Sync> Send for GkArc<T> {}
 unsafe impl<T: Intrusive + Send + Sync> Sync for GkArc<T> {}
 
 impl<T: Intrusive> GkArc<T> {
-    /// Move `value` to the heap, with one owner. [`gk_arc!`] is the short form.
+    /// Move `value` to the heap, with one owner. [`gk_arc!`](crate::gk_arc!) is the short form.
     #[inline]
     pub fn new(value: T) -> Self {
         // `value` is owned, so its count is 1 (module invariants).
@@ -175,7 +175,7 @@ impl<T: Intrusive> GkArc<T> {
     }
 }
 
-/// The functions of `Arc` that the pool does not call, public like the rest.
+/// The rest of `Arc`'s functions.
 impl<T: Intrusive> GkArc<T> {
     /// Whether both point to the same allocation.
     #[inline]
@@ -380,11 +380,13 @@ mod macros {
         };
     }
 
+    #[cfg(test)]
     pub(crate) use {gk_arc, gk_arc_struct};
 }
 
+#[cfg(test)]
 pub(crate) use macros::{gk_arc, gk_arc_struct};
 
 #[cfg(test)]
-#[path = "../../tests/unit/gk_arc.rs"]
+#[path = "../tests/unit/gk_arc.rs"]
 mod tests;

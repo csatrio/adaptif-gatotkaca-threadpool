@@ -1,7 +1,7 @@
 //! `src/blocking/`, without the public pool type (`mod.rs` there): the models drive the pool,
 //! queue and counter beneath it.
 
-#[path = "../../../src/blocking/gk_arc.rs"]
+#[path = "../../../arc/src/gk_arc.rs"]
 pub(crate) mod gk_arc;
 #[path = "../../../src/blocking/idle.rs"]
 mod idle;
