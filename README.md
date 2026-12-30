@@ -10,8 +10,9 @@ Developed and maintained by **[PT Adaptif Sinergi Dinamis](https://adaptif.co.id
 **A blocking thread pool for synchronous work, with no async runtime required.**
 
 `GkThreadPool` runs closures on worker threads. Each `spawn` returns a `JoinHandle`: a future for
-the closure's output that any executor can await. The pool uses only `std` threads and atomics; cache-line
-padding and backoff live in the crate itself.
+the closure's output that any executor can await. The crate is a `std`-only library: it uses only the standard
+library's threads and atomics, with no third-party runtime or utility crate. The parts of crossbeam's `CachePadded`
+and `Backoff` it needs are folded into internal code, which keeps the dependency chain light.
 
 Each thread that spawns queues its tasks in its own ring. No mutex is taken on any path: spawning, running,
 waking, parking, growing and shutting down use atomics only.
@@ -191,8 +192,9 @@ assert_eq!(double(&pool, 21).await, Some(42));
 
 ## Changes in 0.5.1
 
-No public API changes: `crossbeam-utils` is no longer a dependency, since cache-line padding and backoff are internal to
-the crate. Since 0.5.0 the crate is split in three, and each exports only what it defines. Import `BlockingExecutor`
+No public API changes: `crossbeam-utils` is no longer a dependency. The crate uses `std` only; the parts of crossbeam's
+cache-line padding (`CachePadded`) and backoff (`Backoff`) that it uses are folded into internal code to lighten the
+dependency chain. Since 0.5.0 the crate is split in three, and each exports only what it defines. Import `BlockingExecutor`
 from `adaptif-gatotkaca-threadpool-interface`, and `GkArc` and its family from
 [`adaptif-gatotkaca-arc`](https://crates.io/crates/adaptif-gatotkaca-arc). The `pool` feature is gone. Since 0.3.0 only
 the owner (see "Ownership") can shut the pool down while other handles are left. Every release is listed in

@@ -30,7 +30,9 @@ The same day, user decision: breaking changes are fine here; isolate the crates 
 need. The pool re-exports nothing from the other two.
 Released from tag `v0.5.0` (pool 0.5.0, arc 0.1.0, interface 0.1.0); check crates.io for what is published.
 On 2026-12-30, user request: `crossbeam-utils` is replaced by the crate's own `src/helpers/` (`Backoff` and
-`CachePadded`, taken from crossbeam-utils); the dependency is gone. Prepared as 0.5.1, tagged `v0.5.1`.
+`CachePadded`, taken from crossbeam-utils); the dependency is gone. The crate is a `std`-only library; the parts of
+crossbeam's `CachePadded` and `Backoff` it needs are folded into internal code to lighten the dependency chain.
+Prepared as 0.5.1, tagged `v0.5.1`.
 
 ## Taking a request
 For every request, identify:
