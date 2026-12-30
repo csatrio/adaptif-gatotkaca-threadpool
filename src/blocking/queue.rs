@@ -28,7 +28,7 @@ use std::{
     sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
-use crossbeam_utils::CachePadded;
+use crate::helpers::CachePadded;
 
 use super::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Backoff, UnsafeCell};
 

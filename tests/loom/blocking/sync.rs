@@ -24,7 +24,7 @@ pub(crate) fn worker_pool() -> usize {
     WORKER_POOL.with(std::cell::Cell::get)
 }
 
-/// `crossbeam_utils::Backoff` for the models: every step yields to loom's scheduler, which
+/// `Backoff` for the models: every step yields to loom's scheduler, which
 /// does not run the other thread otherwise.
 pub(crate) struct Backoff;
 

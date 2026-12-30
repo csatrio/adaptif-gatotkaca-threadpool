@@ -5,7 +5,7 @@ default-members = [".", "arc", "interface"]
 
 [package]
 name = "adaptif-gatotkaca-threadpool"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 rust-version = "1.88"
 authors = ["PT Adaptif Sinergi Dinamis"]
@@ -26,9 +26,6 @@ exclude = ["AGENTS.md", "CLAUDE.md", ".gitignore", "rustfmt.toml", "tests/loom/"
 adaptif-gatotkaca-arc = { version = "0.1.0", path = "arc" }
 # The `BlockingExecutor` trait, which `GkThreadPool` implements.
 adaptif-gatotkaca-threadpool-interface = { version = "0.1.0", path = "interface" }
-# Cache-line padding for the pool's shared state and the ring's indices (`CachePadded`), and the wait backoff (`Backoff`).
-# Both are core-only: no default features, so the `std` modules of crossbeam-utils are not compiled in.
-crossbeam-utils = { version = "0.8", default-features = false }
 
 [dev-dependencies]
 # Benchmarks (`benches/`): `cargo_bench_support` only; the default `rayon` feature would add threads.

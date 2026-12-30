@@ -9,6 +9,8 @@
 #![allow(dead_code)]
 
 mod blocking;
+#[path = "../../src/helpers/mod.rs"]
+mod helpers;
 #[path = "../../src/task.rs"]
 mod task;
 

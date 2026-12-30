@@ -105,7 +105,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossbeam_utils::CachePadded;
+use crate::helpers::CachePadded;
 
 use super::{
     gk_arc::{GkArc, gk_arc, gk_arc_struct},

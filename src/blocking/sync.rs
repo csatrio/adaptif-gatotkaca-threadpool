@@ -28,8 +28,8 @@ pub(crate) fn worker_pool() -> usize {
 }
 
 /// Paces a wait for another thread (it is in the middle of a two-step operation, or about to
-/// publish work): `spin` backs off exponentially, `snooze` does too and then yields the thread.
-pub(crate) use crossbeam_utils::Backoff;
+/// publish work): `snooze` backs off exponentially.
+pub(crate) use crate::helpers::Backoff;
 
 /// Whether the thread of `handle` has finished.
 #[inline]

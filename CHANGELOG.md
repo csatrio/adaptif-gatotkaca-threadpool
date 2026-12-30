@@ -2,6 +2,14 @@
 
 Every release of `adaptif-gatotkaca-threadpool`. Versions are on [crates.io](https://crates.io/crates/adaptif-gatotkaca-threadpool).
 
+## 0.5.1 - 2026-12-30
+
+### Changed
+
+- `crossbeam-utils` is no longer a dependency. Cache-line padding (`CachePadded`) and wait backoff (`Backoff`) are
+  internal helpers in `src/helpers/`, taken from crossbeam-utils with its copyright and license notice kept. No public
+  API change.
+
 ## 0.5.0 - 2026-12-29
 
 **Breaking.** The crate is split in three, and each crate exports only what it defines.

@@ -10,8 +10,8 @@ Developed and maintained by **[PT Adaptif Sinergi Dinamis](https://adaptif.co.id
 **A blocking thread pool for synchronous work, with no async runtime required.**
 
 `GkThreadPool` runs closures on worker threads. Each `spawn` returns a `JoinHandle`: a future for
-the closure's output that any executor can await. The pool uses only `std` threads and atomics, plus
-`crossbeam-utils` for cache-line padding and backoff.
+the closure's output that any executor can await. The pool uses only `std` threads and atomics; cache-line
+padding and backoff live in the crate itself.
 
 Each thread that spawns queues its tasks in its own ring. No mutex is taken on any path: spawning, running,
 waking, parking, growing and shutting down use atomics only.
@@ -189,12 +189,14 @@ assert_eq!(double(&pool, 21).await, Some(42));
 - The benchmarks (`benches/pool.rs`, run with `cargo bench --bench pool`) measure one machine; no
   numbers are quoted here.
 
-## Changes in 0.5.0
+## Changes in 0.5.1
 
-Each crate exports only what it defines. Import `BlockingExecutor` from `adaptif-gatotkaca-threadpool-interface`, and
-`GkArc` and its family from [`adaptif-gatotkaca-arc`](https://crates.io/crates/adaptif-gatotkaca-arc). The `pool`
-feature is gone. Since 0.3.0 only the owner (see "Ownership") can shut the pool down while other handles are left. Every
-release is listed in [CHANGELOG.md](https://github.com/csatrio/adaptif-gatotkaca-threadpool/blob/main/CHANGELOG.md).
+No public API changes: `crossbeam-utils` is no longer a dependency, since cache-line padding and backoff are internal to
+the crate. Since 0.5.0 the crate is split in three, and each exports only what it defines. Import `BlockingExecutor`
+from `adaptif-gatotkaca-threadpool-interface`, and `GkArc` and its family from
+[`adaptif-gatotkaca-arc`](https://crates.io/crates/adaptif-gatotkaca-arc). The `pool` feature is gone. Since 0.3.0 only
+the owner (see "Ownership") can shut the pool down while other handles are left. Every release is listed in
+[CHANGELOG.md](https://github.com/csatrio/adaptif-gatotkaca-threadpool/blob/main/CHANGELOG.md).
 
 ## MSRV
 

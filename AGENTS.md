@@ -29,6 +29,8 @@ The same day, user request: `GkArc` moved to `adaptif-gatotkaca-arc` (0.1.0, `ar
 The same day, user decision: breaking changes are fine here; isolate the crates so users download only what they
 need. The pool re-exports nothing from the other two.
 Released from tag `v0.5.0` (pool 0.5.0, arc 0.1.0, interface 0.1.0); check crates.io for what is published.
+On 2026-12-30, user request: `crossbeam-utils` is replaced by the crate's own `src/helpers/` (`Backoff` and
+`CachePadded`, taken from crossbeam-utils); the dependency is gone. Prepared as 0.5.1, tagged `v0.5.1`.
 
 ## Taking a request
 For every request, identify:
@@ -63,6 +65,8 @@ Do not invent requirements. Ask for clarification when ambiguity materially affe
   license copies. No dependency. The two source files are the same code over two widths: change both together. The
   pool shares `Shared` through `GkArc`.
 - `src/executor.rs`: `BlockingExecutor` for `GkThreadPool`.
+- `src/helpers/`: the crate's own cache-line padding (`CachePadded`) and wait backoff (`Backoff`), taken from
+  crossbeam-utils. The loom models build them too (`tests/loom/main.rs`).
 - `src/lib.rs`: crate root. Exports the pool's public API and includes `README.md` as the crate docs.
 - `src/task.rs`: `JoinHandle`, `JoinError`, and the task: one allocation shared by the queue's `RunHandle` and the
   handle, its cells handed over by an atomic state word (tokio's join-waker protocol).
@@ -193,12 +197,11 @@ This file outranks every skill page.
 5. **Miri runs with strict provenance.** Since 2026-12-09 nothing in the crate round-trips pointers through exposed
    provenance: the MPMC queue and its `adaptif-gatotkaca-utils` Treiber stack were removed. The miri command passes
    under `-Zmiri-strict-provenance`. Keep it passing: a new pointer round-trip must not rely on exposed provenance.
-6. **`crossbeam-utils` is the only third-party utility dependency** (the arc and interface crates are this workspace's). `crossbeam-utils = { version = "0.8", default-features = false }`
-   provides `CachePadded` for `pool.rs` and `queue.rs`, and `Backoff` (through `sync.rs`) for the waits (user decision,
-   2026-12-09). The default features are off since 2026-12-09, user request: both items are core-only, so no `std`
-   feature is enabled. Only these two items may be used from it. A version change is an upgrade task
-   (`general/upgrade/version-delta-analyst.md`), not a number edit. This replaces the former `adaptif-gatotkaca-utils`
-   rule (2026-12-09).
+6. **No third-party utility dependency.** The pool depends only on this workspace's `arc` and `interface` crates.
+   `CachePadded` for `pool.rs` and `queue.rs`, and `Backoff` (through `sync.rs`) for the waits, live in `src/helpers/`
+   (user request, 2026-12-30, replacing `crossbeam-utils`; the files are taken from crossbeam-utils, MIT OR Apache-2.0,
+   with their notice kept). Only these two items are used from there. This replaces the `crossbeam-utils` rule
+   (2026-12-09) and the former `adaptif-gatotkaca-utils` rule.
 7. **Commits only when the user asks, with no `Co-Authored-By` trailer.** Reason: user decision (2026-12-09). The
    skill library's default, a commit at every finished phase, is not adopted here.
 8. **No performance claim without its measurement.** A claim in the docs states its numbers and how they were
@@ -214,7 +217,8 @@ This file outranks every skill page.
 11. **License: `MIT OR Apache-2.0`, laid out as the `adaptif-gatotkaca-eventfd` crate.** Reason: the crate is to be
     published, and the user asked for eventfd's layout (2026-12-09). The copyright in `LICENSE-MIT` is PT Adaptif
     Sinergi Dinamis, as in eventfd. Tokio's notice stays in `NOTICE`, because the design is inspired by Tokio.
-    The code is the project's own work: do not add attribution to any other project (user instruction, 2026-12-09).
+    Another project's code used here is attributed cleanly, with its copyright and license notice kept (user decision,
+    2026-12-30, replacing the 2026-12-09 rule that allowed no attribution to any other project).
 12. **No mutex in the shipped code.** No `Mutex`, `RwLock` or lock-like spin loop guards shared data: task, queue,
     sleepers, threads and the shutdown waiter all hand over with atomics (`task.rs`, `queue.rs`, `slots.rs`,
     `pool.rs` module docs). The one mutex is loom's `Parker` stand-in in `tests/loom/blocking/sync.rs`. A short wait
